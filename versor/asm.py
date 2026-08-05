@@ -234,6 +234,7 @@ def assemble(text: str) -> ProgramBuilder:
     except ValueError as e:
         raise AsmError(str(e))
     c = None
+    machine_names: set[str] = set()
 
     for ln, raw in enumerate(lines, 1):
         line = _strip(raw)
@@ -246,9 +247,12 @@ def assemble(text: str) -> ProgramBuilder:
             if directive == ".chain":
                 c = pb.chain(parts[1].strip() if len(parts) > 1 else "")
             elif directive == ".machine":
-                pb.machines.append(
-                    _parse_machine(parts[1] if len(parts) > 1 else "",
-                                    ln, chain_ids, n_chains))
+                ms = _parse_machine(parts[1] if len(parts) > 1 else "",
+                                     ln, chain_ids, n_chains)
+                if ms.name in machine_names:
+                    raise _err(ln, f"duplicate machine name {ms.name!r}")
+                machine_names.add(ms.name)
+                pb.machines.append(ms)
             continue  # .name/.decoder handled in prescan
 
         if c is None:

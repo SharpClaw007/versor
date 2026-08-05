@@ -156,5 +156,35 @@ class TestMachineDirective:
         assert prog.machines[1].P0.tolist() == [0.0, 10.0, 0.0]
 
     def test_machine_directive_unknown_chain(self):
-        with pytest.raises(AsmError):
+        with pytest.raises(AsmError, match="line 1"):
             assemble(".machine a nosuch\n.chain main\n  HALT\n")
+
+    def test_machine_directive_malformed_at_wrong_count(self):
+        with pytest.raises(AsmError, match="expected 'at x y z'"):
+            assemble(".machine a main at 0 0\n.chain main\n  HALT\n")
+
+    def test_machine_directive_malformed_at_non_numeric(self):
+        with pytest.raises(AsmError, match="expected a number"):
+            assemble(".machine a main at 0 0 nope\n.chain main\n  HALT\n")
+
+    def test_machine_directive_after_its_chain(self):
+        # .machine may forward- or back-reference a .chain; labels are fully
+        # known after prescan regardless of source order.
+        text = ".chain main\n  LOADI 1\n  OUT\n  HALT\n.machine a main at 1 2 3\n"
+        prog = assemble(text).build()
+        assert prog.machines[0].name == "a"
+        assert prog.machines[0].chain == 0
+        assert prog.machines[0].P0.tolist() == [1.0, 2.0, 3.0]
+
+    def test_machine_directive_duplicate_name(self):
+        with pytest.raises(AsmError, match="duplicate machine name"):
+            assemble(".machine a main\n.machine a main\n.chain main\n  HALT\n")
+
+    def test_machine_directive_bare_int_chain(self):
+        text = ".machine a 0\n.chain main\n  HALT\n"
+        prog = assemble(text).build()
+        assert prog.machines[0].chain == 0
+
+    def test_machine_directive_bare_int_chain_out_of_range(self):
+        with pytest.raises(AsmError, match="out of range"):
+            assemble(".machine a 5\n.chain main\n  HALT\n")

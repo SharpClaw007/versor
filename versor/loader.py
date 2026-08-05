@@ -161,6 +161,7 @@ def from_dict(data: dict) -> Program:
         if not isinstance(raw_machines, list) or not raw_machines:
             raise LoadError("'machines' must be a non-empty list")
         machines = []
+        seen_names: set[str] = set()
         for i, rm in enumerate(raw_machines):
             if not isinstance(rm, dict):
                 raise LoadError(f"machine {i}: expected an object, got {rm!r}")
@@ -169,6 +170,9 @@ def from_dict(data: dict) -> Program:
                 raise LoadError(
                     f"machine {i}: 'chain' must be a valid chain id, got {mchain!r}")
             mname = str(rm.get("name", f"m{i}"))
+            if mname in seen_names:
+                raise LoadError(f"machine {i}: duplicate machine name {mname!r}")
+            seen_names.add(mname)
             P0 = _vec3(rm["P0"], f"machine {i} P0") if "P0" in rm else np.zeros(3)
             if "F0" in rm:
                 F0v = _vec4(rm["F0"], f"machine {i} F0")

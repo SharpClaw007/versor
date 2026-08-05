@@ -155,3 +155,10 @@ def test_machines_non_dict_entry_rejected():
     d["machines"] = [["not", "a", "dict"]]
     with pytest.raises(LoadError):
         from_dict(d)
+
+
+def test_machines_duplicate_name_rejected():
+    d = _minimal_program_dict()
+    d["machines"] = [{"chain": 0, "name": "alice"}, {"chain": 0, "name": "alice"}]
+    with pytest.raises(LoadError, match="duplicate machine name"):
+        from_dict(d)
