@@ -608,15 +608,22 @@ keeps $F = 1$.
 > them — including the register index $\lfloor n \rfloor \bmod 4$ and
 > `CALL`'s fractional scale (§3, open problem 1). ∎
 
-So $c_F$ executes the authored opcode sequence, and by Theorem 5 its
-displacement is the authored displacement rotated by $\rho_F$ — precisely
-what a call site rotated by $F$ wants. That guards are *not* rewritten is
-what keeps this a compiler transform rather than a semantic change:
-`add_two`'s two call sites still select different arms after
-specialization, so orientation-as-argument (§5) survives intact. What
-changes is that each arm now executes as authored, so the second call
-contributes $+2.5$ in the caller's frame instead of the $-2.5$ that raw
-reinterpretation produced.
+So $c_F$ executes the authored opcode sequence, and by Proposition 6 its
+displacement is $\sum_e \rho_F(v_e) = \rho_F\big(\sum_e v_e\big)$: the
+displacement authored along the path taken, rotated by $\rho_F$ — precisely
+what a call site rotated by $F$ wants. Proposition 6 is the right tool here
+and Theorem 5 is not: the clone inherits the caller's accumulator and
+registers *unrotated*, and may touch memory, so the theorem's hypotheses
+fail at a real call site — but Proposition 6 needs none of them, holding
+along whatever path the clone actually takes.
+
+That guards are *not* rewritten is what keeps this a compiler transform
+rather than a semantic change: `add_two`'s two call sites still select
+different arms after specialization, so orientation-as-argument (§5)
+survives intact — and the path taken, hence the displacement, may genuinely
+differ between clones. What changes is that each arm now executes as
+authored, so the second call contributes $+2.5$ in the caller's frame
+instead of the $-2.5$ that raw reinterpretation produced.
 
 **Termination.** The clone set is a subset of chains $\times$ entry frames,
 and the second factor need not be finite.
