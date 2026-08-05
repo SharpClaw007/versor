@@ -78,6 +78,10 @@ def test_round_robin_same_round_visibility():
     assert r.machines[0].halt_reason == "HALT"
     assert r.machines[1].halt_reason == "HALT"
     assert r.machines[1].out[0] == pytest.approx(3.0)
+    # Pins lockstep round-robin against a run-to-completion impostor: m0
+    # only needs 3 steps (LOADI/STORE/HALT) but the world still spends a
+    # 4th round stepping m1 (NOP/LOAD/OUT/HALT) one-at-a-time.
+    assert r.rounds == 4
 
 
 def test_deterministic():
@@ -86,6 +90,10 @@ def test_deterministic():
     r1, r2 = run_world(prog), run_world(prog)
     assert [m.out for m in r1.machines] == [m.out for m in r2.machines]
     assert r1.rounds == r2.rounds
+    # Pins the actual round count (3: LOADI, OUT, HALT in lockstep) so a
+    # run-to-completion world (which would still pass the equality checks
+    # above) can't masquerade as round-robin.
+    assert r1.rounds == 3
 
 
 def test_fault_isolation():
@@ -103,6 +111,12 @@ def test_deadlock_exhausts_budgets():
     r = run_world(_two_machine_prog([spinner, spinner]), step_budget=200)
     assert all(m.halt_reason == "fault: StepBudgetExhausted"
                for m in r.machines)
+    # Round 200 leaves both machines at steps == step_budget (not yet
+    # faulted); round 201 is where Machine.step()'s budget check fires for
+    # both, in lockstep. A run-to-completion world would exhaust one
+    # machine's budget entirely before ever touching the other and land on
+    # a different round count.
+    assert r.rounds == 201
 
 
 def test_single_machine_world_matches_plain_run():
@@ -111,3 +125,17 @@ def test_single_machine_world_matches_plain_run():
     b.chain().loadi(4).out().halt()
     prog = b.build()
     assert run_world(prog).machines[0].out == run_program(prog).out
+
+
+def test_non_versor_fault_escapes(monkeypatch):
+    """World.run() must only swallow VersorFault — any other exception from
+    Machine.step() (a bug, not a machine-level fault) should propagate and
+    blow up the world, not be silently absorbed like a per-machine fault."""
+    def boom(self):
+        raise RuntimeError("not a VersorFault")
+
+    monkeypatch.setattr(Machine, "step", boom)
+    prog = _two_machine_prog([lambda c: c.loadi(1).out().halt(),
+                              lambda c: c.loadi(2).out().halt()])
+    with pytest.raises(RuntimeError):
+        run_world(prog)
