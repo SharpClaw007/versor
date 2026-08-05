@@ -134,3 +134,27 @@ class TestErrors:
     def test_empty_file(self):
         with pytest.raises(AsmError, match="no instructions"):
             assemble("; nothing here\n")
+
+
+class TestMachineDirective:
+    def test_machine_directive(self):
+        src = """
+        .machine alice main at 0 0 0
+        .machine bob   echo at 0 10 0
+        .chain main
+            LOADI 1
+            OUT
+            HALT
+        .chain echo
+            LOADI 2
+            OUT
+            HALT
+        """
+        prog = assemble(src).build()
+        assert [m.name for m in prog.machines] == ["alice", "bob"]
+        assert prog.machines[1].chain == 1
+        assert prog.machines[1].P0.tolist() == [0.0, 10.0, 0.0]
+
+    def test_machine_directive_unknown_chain(self):
+        with pytest.raises(AsmError):
+            assemble(".machine a nosuch\n.chain main\n  HALT\n")

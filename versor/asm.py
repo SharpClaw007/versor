@@ -45,6 +45,7 @@ import numpy as np
 
 from .builder import Arm, ProgramBuilder, arm
 from .errors import LoadError
+from .loader import MachineSpec
 
 GUARDS = {
     "x": (1, 0, 0), "+x": (1, 0, 0), "-x": (-1, 0, 0),
@@ -212,6 +213,8 @@ def _prescan(lines: list[str]) -> tuple[str, str, dict[str, int], int]:
                         raise _err(ln, f"duplicate chain name {cname!r}")
                     chain_ids[cname] = n_chains
                 n_chains += 1
+            elif directive == ".machine":
+                pass  # resolved against chain_ids in the second pass
             else:
                 raise _err(ln, f"unknown directive {directive!r}")
         else:
@@ -239,8 +242,13 @@ def assemble(text: str) -> ProgramBuilder:
 
         if line.startswith("."):
             parts = line.split(None, 1)
-            if parts[0].lower() == ".chain":
+            directive = parts[0].lower()
+            if directive == ".chain":
                 c = pb.chain(parts[1].strip() if len(parts) > 1 else "")
+            elif directive == ".machine":
+                pb.machines.append(
+                    _parse_machine(parts[1] if len(parts) > 1 else "",
+                                    ln, chain_ids, n_chains))
             continue  # .name/.decoder handled in prescan
 
         if c is None:
@@ -298,6 +306,31 @@ def assemble(text: str) -> ProgramBuilder:
             raise _err(ln, str(e))
 
     return pb
+
+
+def _parse_machine(args: str, ln: int, chain_ids: dict[str, int],
+                    n_chains: int) -> MachineSpec:
+    """Parse '.machine <name> <chain-label> [at <x> <y> <z>]'."""
+    parts = args.split()
+    if len(parts) < 2:
+        raise _err(ln, ".machine needs: name chain-label [at x y z]")
+    name, chain_label, rest = parts[0], parts[1], parts[2:]
+    if chain_label in chain_ids:
+        cid = chain_ids[chain_label]
+    else:
+        try:
+            cid = int(chain_label)
+        except ValueError:
+            raise _err(ln, f".machine: unknown chain {chain_label!r}")
+        if not 0 <= cid < n_chains:
+            raise _err(ln, f".machine: chain {cid} out of range (0..{n_chains - 1})")
+    P0 = None
+    if rest:
+        if rest[0].lower() != "at" or len(rest) != 4:
+            raise _err(ln, ".machine: expected 'at x y z'")
+        P0 = np.array([_parse_num(v, ln, ".machine at") for v in rest[1:]])
+    return MachineSpec(name=name, chain=cid, P0=P0) if P0 is not None \
+        else MachineSpec(name=name, chain=cid)
 
 
 def _parse_arms(args: str, ln: int, chain_ids: dict[str, int],
