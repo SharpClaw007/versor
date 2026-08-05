@@ -138,3 +138,20 @@ def test_machines_f0_normalized_with_warning():
     prog_ = from_dict(d)
     assert prog_.machines[0].F0 == pytest.approx((1.0, 0.0, 0.0, 0.0))
     assert any("F0" in w for w in prog_.warnings)
+
+
+def test_machines_bad_s0_rejected():
+    d = _minimal_program_dict()
+    d["machines"] = [{"chain": 0, "S0": "fast"}]
+    with pytest.raises(LoadError, match="S0"):
+        from_dict(d)
+    d["machines"] = [{"chain": 0, "S0": None}]
+    with pytest.raises(LoadError, match="S0"):
+        from_dict(d)
+
+
+def test_machines_non_dict_entry_rejected():
+    d = _minimal_program_dict()
+    d["machines"] = [["not", "a", "dict"]]
+    with pytest.raises(LoadError):
+        from_dict(d)

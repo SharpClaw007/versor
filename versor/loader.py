@@ -183,7 +183,11 @@ def from_dict(data: dict) -> Program:
                 F0 = tuple(float(c) for c in F0v)
             else:
                 F0 = (1.0, 0.0, 0.0, 0.0)
-            S0 = float(rm.get("S0", 1.0))
+            try:
+                S0 = float(rm.get("S0", 1.0))
+            except (TypeError, ValueError):
+                raise LoadError(
+                    f"machine {i}: S0 must be a number, got {rm.get('S0')!r}")
             machines.append(MachineSpec(name=mname, chain=mchain, P0=P0, F0=F0, S0=S0))
 
     prog = Program(chains=chains, name=name, version=version, decoder=decoder,
