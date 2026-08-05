@@ -25,7 +25,11 @@ mathematics that forced the resolution is given here.
 9. [Computability sketch](#9-computability-sketch)
 10. [Numerical design](#10-numerical-design)
 11. [Implementation correspondence](#11-implementation-correspondence)
-12. [Open problems](#12-open-problems)
+12. [Compiling to Versor](#12-compiling-to-versor)
+    - [12.1 Orientation-specialized chain cloning](#121-orientation-specialized-chain-cloning)
+    - [12.2 Register allocation as path planning](#122-register-allocation-as-path-planning)
+    - [12.3 The calling convention as displacement calculus](#123-the-calling-convention-as-displacement-calculus)
+13. [Open problems](#13-open-problems)
 
 ---
 
@@ -540,12 +544,244 @@ The implementation's numerical rules, in terms of the structures above:
 | $\mathbb{R}^{3m}$ program space, line probes | `versor/interp.py`, `examples/interpolate.py` |
 | Wall distances & evolutionary search (§8.1) | `versor/synth.py`, `examples/synthesize.py` |
 | Minsky embedding (§9), mechanized | `versor/minsky.py`, `tests/test_minsky.py` |
+| Orientation-specialized cloning (§12.1) | `versor/clone.py` |
+| Harmless-mover routing, spill slots (§12.2) | `versor/route.py`, `versor/vhl.py` |
 | Antipodal line packing (open problem 6) | `tools/optimize_sphere26.py` → `Sphere26` |
 | JS semantics parity (golden files) | `docs/playground/`, `tools/make_golden.py` |
 | Theorem 5 / Prop. 4 / Prop. 6 / §8 numbers as tests | `tests/` (M1, M3, M6 suites) |
 | Every number in this paper | `docs/calcs.py` |
 
-## 12. Open problems
+## 12. Compiling to Versor
+
+Sections 1–11 describe the language. This section describes what a compiler
+must do to hit it, and the three transforms below are each forced by a
+geometric fact rather than chosen for convenience: an instruction means
+different things under different orientations (§12.1), a machine must
+physically stand in an address to use it (§12.2), and a function's return
+value is a displacement (§12.3). All three ship — `versor/clone.py`,
+`versor/route.py`, and the VHL compiler in `versor/vhl.py`.
+
+### 12.1 Orientation-specialized chain cloning
+
+Theorem 5 says rotating an *entire* program is a symmetry. The compiler's
+problem is the opposite one: rotating the caller while leaving the callee's
+stored segments alone is not.
+
+A chain's edges carry raw world-space vectors decoded through the live
+frame, $Q(\rho_F^{-1}(\hat v))$ (§3). A chain authored under the identity
+frame — which is what the builder and assembler emit — therefore means what
+it says only at call sites whose live frame is the identity. Entered under
+$F$, every segment is pulled back through $\rho_F^{-1}$ and *reinterprets*:
+the same stored geometry decodes to a different opcode sequence. A chain is
+reusable exactly across call sites that share an orientation class. This is
+why v0.3b's scaled self-similar recursion works straight off (`zoom.vsr`
+never turns) while a fractal with turns does not.
+
+Guards are exempt. They are stored frame-locally and rotated forward by the
+live frame at branch time (§4), so they are the language's *intended* frame
+dependence. Only the accidental kind — opcode reinterpretation of raw
+segments — has to be compiled away.
+
+**The transform.** For each reachable pair (chain $c$, entry frame $F$)
+emit a clone $c_F$ in which every segment is conjugated,
+
+$$ v \;\longmapsto\; F v F^{-1} = \rho_F(v), $$
+
+guards are copied verbatim, and every internal `CALL` is retargeted to the
+callee's clone for the *composed* entry frame. Entry frames compose down
+the call tree: inside $c_F$, a call site at relative frame $G$ — the
+rotation $c$ has accumulated from its own entry to that vertex, computed
+under identity entry — requires the callee's clone for $FG$. The root chain
+keeps $F = 1$.
+
+> **Proposition 8 (specialization is decode-preserving).** Run $c_F$ from a
+> call site whose live frame is $F$. At the vertex whose relative frame is
+> $G$ the live frame is $FG$, and the rewritten segment decodes to
+> $$ \rho_{FG}^{-1}\big(\rho_F(v)\big) \;=\;
+>    \rho_G^{-1}\rho_F^{-1}\rho_F(v) \;=\; \rho_G^{-1}(v), $$
+> which is exactly what the original segment decodes to at that vertex
+> under identity entry — same key, same cell.
+>
+> *Proof.* $\rho$ is a homomorphism, so $\rho_{FG}^{-1} = \rho_G^{-1}\rho_F^{-1}$;
+> the middle pair cancels. Magnitudes are untouched because
+> $\rho_F \in SO(3)$ is an isometry, so the operand channel survives with
+> them — including the register index $\lfloor n \rfloor \bmod 4$ and
+> `CALL`'s fractional scale (§3, open problem 1). ∎
+
+So $c_F$ executes the authored opcode sequence, and by Theorem 5 its
+displacement is the authored displacement rotated by $\rho_F$ — precisely
+what a call site rotated by $F$ wants. That guards are *not* rewritten is
+what keeps this a compiler transform rather than a semantic change:
+`add_two`'s two call sites still select different arms after
+specialization, so orientation-as-argument (§5) survives intact. What
+changes is that each arm now executes as authored, so the second call
+contributes $+2.5$ in the caller's frame instead of the $-2.5$ that raw
+reinterpretation produced.
+
+**Termination.** The clone set is a subset of chains $\times$ entry frames,
+and the second factor need not be finite.
+
+> **Proposition 9 (finiteness).** Let $E \subseteq SO(3)$ be the set of
+> entry frames generated from the root's identity by the composition rule.
+> Specialization terminates iff $E$ is finite, and then emits at most $|E|$
+> clones per chain. In particular it terminates whenever the group $G$
+> generated by the program's frame rotations is finite, with $|E| \le |G|$;
+> and it fails to terminate whenever some cycle of the call graph
+> accumulates a rotation of infinite order.
+>
+> *Proof.* Each entry frame is a product of frame rotations occurring in
+> the program, so $E$ lies in the submonoid they generate; when $G$ is
+> finite that submonoid is $G$ itself, giving $|E| \le |G|$, and the clone
+> set injects into chains $\times E$. Conversely let a call-graph cycle
+> carry accumulated rotation $g$ with $g^k \ne 1$ for every $k \ge 1$.
+> Traversing it $k$ times produces entry frames $F_0\,g^k$, pairwise
+> distinct since $F_0 g^j = F_0 g^k \Rightarrow g^{j-k} = 1$; so $E$ is
+> infinite. ∎
+
+Because the infinite case is a decision problem about rotation angles, the
+implementation does not attempt it: it interns frames up to the sign
+ambiguity of §2 and stops at a clone budget, reporting that the program's
+rotation angles likely generate an infinite group. The three restrictions
+it checks are exactly the conditions making the relative frame $G$ at a
+vertex well defined — no `POPF` (which makes the frame path-dependent), no
+disagreement between converging paths, and no rotation directly behind a
+`JMPZ`/`JMPP` (a skippable rotation makes the frame runtime-dependent).
+
+**Worked number: the Lévy C curve.** `levy(d)` authors $d + 1$ chains
+naively — an entry chain plus one per level, each level assuming identity
+entry and performing *turn $\pi/4$, recurse at scale $1/\sqrt2$, turn
+$3\pi/2$, recurse, turn $\pi/4$*. Run directly it faults. Its only frame
+operations are rotations about $\hat z$ by multiples of $\pi/4$, so $G$ is
+cyclic of order 8 and Proposition 9 bounds the clone set by $8(d+1)$. The
+realized count is smaller, because each level hands its callee only two
+relative frames ($\pi/4$ and $7\pi/4$) and their compositions alternate in
+parity: level 1 is entered at $\{0\}$, level 2 at $\{\pi/4, 7\pi/4\}$,
+level 3 at $\{0, \pi/2, 3\pi/2\}$, and from level 4 on the entry set
+saturates at four, swinging between the odd and the even multiples of
+$\pi/4$. Hence
+
+$$ \underbrace{1}_{\text{entry}} + 1 + 2 + 3 + 4\,(d-3) \;=\; 4d - 5
+   \qquad (d \ge 3). $$
+
+The shipped `examples/levy.vsr` is `specialize(levy(9))`: **10 naive chains
+become 31 clones**, against a group bound of 80.
+`test_clone.py::test_clone_count_exact_and_matches_shipped_example` pins
+the 31 and checks it against the file on disk.
+
+### 12.2 Register allocation as path planning
+
+Storage is four registers plus position-addressed memory (§6), and every
+instruction moves (§5). Those two facts do not compose the way they do on a
+register machine: `STORE` and `LOAD` act at the cell their own segment
+arrives in, so *to use an address you must stand in it*. Spilling is
+therefore not "emit a store" — it embeds a routing problem in
+$\mathbb{R}^3$, and the register allocator is a path planner.
+
+**Harmless movers.** The compiler needs instructions whose displacement it
+chooses and whose effect it can throw away. Park the accumulator on the
+v0.4 data stack (`PUSHA` … `POPA`) and $A$ is dead; then
+
+$$ \texttt{LOADI},\ \texttt{SCALE},\ \texttt{ADD},\ \texttt{SUB},\
+   \texttt{DOT},\ \texttt{CROSS} $$
+
+are pure movement at *any* magnitude, and `REJ` joins them below magnitude
+1. That restriction is §3's register-index channel doing double duty:
+$\lfloor n \rfloor \bmod 4 = 0$ for $n < 1$ selects $R_0$, which VHL's
+prelude holds at the unit vector, and `REJ` faults only on a *zero*
+register. Register reads cannot fault and $A$ is dead, so whatever junk the
+movers compute is irrelevant — only their geometry counts. Larger `REJ`
+displacements are chunked into sub-unit pieces to hold the index at 0.
+
+> **Proposition 10 (routability).** In every shipped decoder the seven
+> harmless movers positively span $\mathbb{R}^3$: for any target $\delta$
+> some 3-subset of them admits nonnegative coefficients realizing $\delta$
+> exactly.
+>
+> *Proof.* The ISA lays the movers out antipodally — the key triples of
+> `ADD`/`DOT`, `SUB`/`SCALE` and `CROSS`/`REJ` are exact negations,
+> $(1,1,0)/(-1,-1,0)$, $(1,-1,0)/(-1,1,0)$, $(1,0,1)/(-1,0,-1)$ — and
+> every shipped decoder's direction section is antipodal, so their cone
+> centers are three pairs $\pm a, \pm b, \pm c$. The three lines are
+> independent in each decoder ($|\det(a,b,c)| = 0.7071$ for `cubic26`,
+> $0.4702$ for `icosa32`, $0.6178$ for `sphere26`, $0.7698$ for
+> `sphere32`), so $(a, b, c)$ is a basis: write
+> $\delta = \alpha a + \beta b + \gamma c$ and replace each generator by
+> its antipode wherever the coefficient is negative. The $2^3$ sign
+> orthants are eight simplicial cones covering $\mathbb{R}^3$, each spanned
+> by a 3-subset of the movers. ∎
+
+The router does not use the proof's cone. It solves all $\binom{7}{3} = 35$
+systems (16 nondegenerate under `cubic26` and `icosa32`, 20 under the
+packed decoders), keeps the nonnegative solutions, and takes the one of
+least total magnitude — the shortest route, since magnitude is path length.
+Residuals sit at floating point ($< 10^{-9}$), several orders inside the
+$\pm 0.5$ that a unit cell affords when §6's rule of aiming at cell
+interiors is followed.
+
+**Soundness rules.** Position is now compiler-tracked state, and three
+rules follow, each with a one-line geometric reason:
+
+- **A variable's home must be invariant at join points.** A spill is
+  compiled once but executed every time control passes it, so a
+  victimization inside a loop body would on the second lap store a stale
+  register into the live slot. VHL therefore spills *wholesale* at loop
+  tops and branch entries, making the home map identical along every
+  incoming edge.
+- **Loop bodies are padded displacement-closed.** By Proposition 6 one
+  traversal adds $\delta = \sum_{e \in C} v_e$; if $\delta \ne 0$ the
+  position at the loop top depends on the trip count, which is data. The
+  compiler routes the body's tail back to the top's position so
+  $\delta = 0$ — §7's staircase deliberately flattened into a closed cycle,
+  trading the screw for a statically known address. Branch arms get the
+  same treatment and converge at a single static point.
+- **Register homes are re-read after any sub-evaluation.** Evaluating one
+  operand can itself trigger a spill, so a variable that was
+  register-resident when an expression was planned may live in memory by
+  the time its opcode is emitted; the emitter re-checks rather than trusts
+  the plan.
+
+Spill slots sit at $x$-stride 2 from $(300, -300, 0)$: far from where
+programs compute, and with an empty cell between consecutive slots so that
+no routing residue can land in a neighbour. The failure mode is honest —
+a `CALL`'s displacement is data-dependent (the callee branches), so
+position becomes statically unknown afterwards and any spill downstream is
+a `CompileError` rather than a store to a guessed address.
+
+### 12.3 The calling convention as displacement calculus
+
+§5 supplies the raw mechanism: a call executes the callee's edges under the
+caller's live frame and returns the displacement it swept, and `RET`
+restores $F$ but never $P$. VHL builds an ordinary value-returning
+convention on top of that, using the v0.4 data stack:
+
+1. the caller `PUSHA`s its live registers, then evaluates and `PUSHA`s the
+   arguments left to right;
+2. `CALL`;
+3. the callee `POPA`s its parameters right to left into its own registers —
+   the stack discipline reverses the order for free — and `PUSHA`s its
+   result; falling off the end of a body pushes $0$, so every function
+   returns a value;
+4. the caller `POPA`s the result, parks it, `POPA`s its saved registers in
+   reverse, and moves the parked result back into $A$.
+
+The inversion relative to §5 is the point. There, displacement *is* the
+return value; here it is the side effect the compiler must account for
+(§12.2), while the value travels by data stack — and Proposition 6, which
+makes the swept sum frame- and data-independent along a fixed path, is
+exactly what lets step 4's position bookkeeping be static at all.
+
+The pressure point is step 4. Restoring the saved registers needs the
+result held somewhere that is not $A$: one free register. With $R_0$
+reserved as the router's unit vector only three general registers remain,
+so a call made with enough locals live has nowhere to park. VHL reserves
+the parking register *before* emitting the call, since allocating it
+afterwards could demand a spill and the call has already made the position
+unknown; when none is available it reports a `CompileError`. This is the
+one place where the geometry defeats the standard remedy — the usual answer
+to register pressure is to spill, and spilling is precisely what an unknown
+position forbids.
+
+## 13. Open problems
 
 1. ~~Scale as an argument channel~~ (spec Q2) — shipped in v0.3b. The pose
    group is now $\mathrm{Sim}(3)$: a scalar $s$ multiplies *movement*
@@ -560,9 +796,9 @@ The implementation's numerical rules, in terms of the structures above:
    behaves identically only across call sites sharing an orientation —
    scaled self-similar recursion works straight off (`zoom.vsr`), but
    fractals with *turns* (Koch, Lévy) require orientation-specialized chain
-   clones, one per call-site frame class. That cloning transform is
-   exactly what a compiler targeting Versor would have to do, and remains
-   open.
+   clones, one per call-site frame class. ~~That cloning transform remains
+   open~~ — it is now a shipped compiler pass, `versor/clone.py`; see
+   §12.1 for the transform, its correctness, and when it terminates.
 2. **Executable memory** (spec Q4): stored vectors as code would make the
    step map depend on $M$ along the path, breaking the piecewise-constant
    structure of §8 in interesting ways (program space becomes

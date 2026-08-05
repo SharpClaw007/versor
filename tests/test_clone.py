@@ -1,5 +1,6 @@
 """Orientation-specialized chain cloning (versor/clone.py)."""
 import math
+import os
 
 import numpy as np
 import pytest
@@ -7,6 +8,9 @@ import pytest
 from versor import Machine, ProgramBuilder, arm
 from versor.clone import SpecializeError, specialize
 from versor.examples import add_two, countdown, levy, zoom
+from versor.loader import load
+
+EXAMPLES = os.path.join(os.path.dirname(__file__), "..", "examples")
 
 
 def run(prog, **kw):
@@ -84,6 +88,19 @@ class TestLevy:
         spec = specialize(levy(6).build())
         # rotations are z-axis multiples of 45deg: at most 8 frames/level
         assert len(spec.chains) <= 1 + 8 * 6
+
+    def test_clone_count_exact_and_matches_shipped_example(self):
+        # whitepaper 12.1's worked number. Entry frames per level saturate
+        # at 4 (not the group's full 8), so levy(d) has 4d - 5 clones for
+        # d >= 3; examples/levy.vsr is specialize(levy(9)): 10 raw -> 31.
+        for depth, expected in [(3, 7), (4, 11), (6, 19), (9, 31)]:
+            spec = specialize(levy(depth).build())
+            assert len(spec.chains) == expected == 4 * depth - 5
+        raw9 = levy(9).build()
+        assert len(raw9.chains) == 10
+        assert len(specialize(raw9).chains) == 31
+        shipped = load(os.path.join(EXAMPLES, "levy.vsr"))
+        assert len(shipped.chains) == 31
 
     def test_scale_still_composes(self):
         spec = specialize(levy(4).build())

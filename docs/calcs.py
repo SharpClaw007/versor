@@ -2,6 +2,7 @@
 
 Usage: python docs/calcs.py [N_SAMPLES]
 """
+import itertools
 import math
 import os
 import sys
@@ -93,6 +94,73 @@ def interpolation_bands():
     print(f"predicted viable fraction: {1 - sum(b - a for a, b in bands):.4f}")
 
 
+def levy_clone_counts():
+    """Orientation-specialized clone counts for the Levy C curve (§12.1).
+
+    levy(d) authors d+1 raw chains (entry + one per level). Its only frame
+    ops are ROTH by pi/4 and 3pi/2, both multiples of pi/4 about z, so the
+    generated rotation group is cyclic of order 8. Entry frames per level
+    saturate at 4 (alternating the odd and the even multiples of pi/4),
+    giving 1 + 1 + 2 + 3 + 4(d-3) = 4d - 5 clones for d >= 3.
+    """
+    from versor.clone import specialize          # noqa: E402
+    from versor.examples import levy             # noqa: E402
+
+    print("Levy C curve, orientation specialization:")
+    for d in range(1, 10):
+        raw = levy(d).build()
+        spec = specialize(raw)
+        closed = 4 * d - 5 if d >= 3 else (2, 4)[d - 1]
+        assert len(spec.chains) == closed, (d, len(spec.chains), closed)
+        print(f"  depth {d}: {len(raw.chains):2d} raw chains -> "
+              f"{len(spec.chains):2d} clones")
+
+    raw9 = levy(9).build()
+    spec9 = specialize(raw9)
+    per_level: dict[str, int] = {}
+    for ch in spec9.chains:
+        level = ch.comment.split(" [entry F=")[0]
+        per_level[level] = per_level.get(level, 0) + 1
+    frames = {ch.comment.split("[entry F=")[1] for ch in spec9.chains}
+    print(f"  examples/levy.vsr = specialize(levy(9)): "
+          f"{len(raw9.chains)} raw -> {len(spec9.chains)} clones")
+    print(f"  clones per level: {list(per_level.values())}")
+    print(f"  distinct entry frames: {len(frames)}  (cyclic group of order 8)")
+
+
+def mover_span():
+    """Harmless movers positively span R^3 in every shipped decoder (§12.2).
+
+    Six of the seven movers form three antipodal opcode pairs -- ADD/DOT,
+    SUB/SCALE, CROSS/REJ -- whose key triples are exact negations. Their
+    three lines are linearly independent, so the 2^3 sign orthants of that
+    basis are 8 simplicial cones covering R^3: every target lies in some
+    3-subset's cone with an exact nonnegative solution.
+    """
+    from versor.route import MOVERS, mover_dirs, route   # noqa: E402
+
+    pairs = [("ADD", "DOT"), ("SUB", "SCALE"), ("CROSS", "REJ")]
+    rng = np.random.default_rng(0)
+    targets = rng.normal(size=(2000, 3)) * rng.uniform(0.1, 50, (2000, 1))
+    print("harmless-mover routing (7 movers, C(7,3) = 35 candidate bases):")
+    for name in ("cubic26", "icosa32", "sphere26", "sphere32"):
+        dirs = mover_dirs(name)
+        anti = all(np.allclose(dirs[a], -dirs[b], atol=1e-12) for a, b in pairs)
+        basis = np.column_stack([dirs[a] for a, _ in pairs])
+        nondeg = sum(abs(np.linalg.det(np.column_stack([dirs[m] for m in c])))
+                     > 1e-9
+                     for c in itertools.combinations(MOVERS, 3))
+        worst = 0.0
+        for t in targets:
+            ops = route(t, name)
+            net = sum((dirs[m] * n for m, n in ops), np.zeros(3))
+            worst = max(worst, float(np.linalg.norm(net - t)))
+        assert anti and worst < 1e-9
+        print(f"  {name:9s} antipodal pairs {anti}, "
+              f"|det| = {abs(np.linalg.det(basis)):.4f}, "
+              f"{nondeg}/35 nondegenerate, max residual {worst:.2e}")
+
+
 def main():
     n = int(sys.argv[1]) if len(sys.argv) > 1 else 2_000_000
     print(f"[{n:,} sphere samples]")
@@ -102,6 +170,8 @@ def main():
     nn_partition(Sphere32(), n // 4)
     icosa_angles()
     interpolation_bands()
+    levy_clone_counts()
+    mover_span()
 
 
 if __name__ == "__main__":
