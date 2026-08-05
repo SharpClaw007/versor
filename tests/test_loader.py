@@ -1,6 +1,6 @@
 import pytest
 
-from versor import LoadError, from_dict
+from versor import LoadError, from_dict, to_dict
 
 
 def prog(chains):
@@ -9,6 +9,10 @@ def prog(chains):
 
 def chain(cid, vertices):
     return {"id": cid, "vertices": vertices}
+
+
+def _minimal_program_dict():
+    return prog([chain(0, [{"id": 0, "out": []}])])
 
 
 def test_minimal_program_loads():
@@ -97,3 +101,40 @@ def test_zero_length_segment_lint_warning():
         {"id": 1, "out": []},
     ])]))
     assert any("zero-length" in w for w in p.warnings)
+
+
+def test_machines_field_roundtrip():
+    d = _minimal_program_dict()
+    d["machines"] = [{"chain": 0, "name": "alice"},
+                     {"chain": 0, "name": "bob", "P0": [0, 10, 0]}]
+    prog_ = from_dict(d)
+    assert [m.name for m in prog_.machines] == ["alice", "bob"]
+    assert prog_.machines[1].P0.tolist() == [0.0, 10.0, 0.0]
+    assert prog_.machines[0].F0 == (1.0, 0.0, 0.0, 0.0)
+    out = to_dict(prog_)
+    assert len(out["machines"]) == 2
+
+
+def test_machines_default_when_absent():
+    prog_ = from_dict(_minimal_program_dict())
+    assert len(prog_.machines) == 1
+    assert prog_.machines[0].chain == 0
+    assert "machines" not in to_dict(prog_)
+
+
+def test_machines_validation():
+    d = _minimal_program_dict()
+    d["machines"] = []
+    with pytest.raises(LoadError):
+        from_dict(d)
+    d["machines"] = [{"chain": 99}]
+    with pytest.raises(LoadError):
+        from_dict(d)
+
+
+def test_machines_f0_normalized_with_warning():
+    d = _minimal_program_dict()
+    d["machines"] = [{"chain": 0, "F0": [2, 0, 0, 0]}]
+    prog_ = from_dict(d)
+    assert prog_.machines[0].F0 == pytest.approx((1.0, 0.0, 0.0, 0.0))
+    assert any("F0" in w for w in prog_.warnings)
