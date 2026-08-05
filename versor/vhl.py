@@ -875,6 +875,10 @@ class _ChainCompiler:
                         self.c.at(other)
                         self.c.op("NOP", 1.0, to=end)
                     self.c.at(end)
+            else:
+                # reached by statement kinds with no codegen yet (send —
+                # Task 8 wires it); never silently drop a statement.
+                raise _err(stmt[-1], f"internal: unknown statement {kind!r}")
         if stack:
             raise CompileError("unclosed '{' at end of file")
 
@@ -909,8 +913,9 @@ def _compile_concurrent(fns: dict, chans: list[str],
     """Compile `machine` blocks: chain i (i < n_machines) is machine i's
     main, fn chains follow at offset n_machines. Channel declarations are
     checked for SPSC (one sender, one receiver) but send/recv codegen is
-    Task 8 — machine bodies using them still parse and check here, they just
-    don't reach code generation in this task's tests."""
+    Task 8 — a machine body using them parses and passes these checks, but
+    still fails to compile once codegen reaches the actual send/recv
+    statement (_ChainCompiler.run()/eval()'s internal-error guards)."""
     n_machines = len(machines)
     if n_machines > MAX_MACHINES:
         raise CompileError(
@@ -919,22 +924,33 @@ def _compile_concurrent(fns: dict, chans: list[str],
         raise CompileError(
             f"too many channels ({len(chans)}); limit is {MAX_CHANNELS}")
 
+    for fn_name, (_params, body, _decl_ln) in fns.items():
+        if _stmts_use_channel(body):
+            raise CompileError(
+                f"function {fn_name!r} uses send/recv — channels belong to "
+                "machines, not shared functions (a fn can be called from "
+                "multiple machines, so channel ownership would be "
+                "undefined under SPSC)")
+
     chan_set = set(chans)
-    senders: dict[str, list[str]] = {c: [] for c in chans}
-    receivers: dict[str, list[str]] = {c: [] for c in chans}
+    # sets of machine *names*, not one entry per send/recv statement — a
+    # machine sending on a channel twice is still exactly one sender.
+    senders: dict[str, set[str]] = {c: set() for c in chans}
+    receivers: dict[str, set[str]] = {c: set() for c in chans}
     for name, stmts, _decl_ln in machines:
         for role, chan_name, ln in _channel_roles(stmts):
             if chan_name not in chan_set:
                 raise _err(ln, f"undeclared channel {chan_name!r}")
-            (senders if role == "sender" else receivers)[chan_name].append(name)
+            (senders if role == "sender" else receivers)[chan_name].add(name)
 
     for c in chans:
         if len(senders[c]) > 1:
             raise CompileError(
-                f"channel {c!r} has multiple senders: {senders[c]}")
+                f"channel {c!r} has multiple senders: {sorted(senders[c])}")
         if len(receivers[c]) > 1:
             raise CompileError(
-                f"channel {c!r} has multiple receivers: {receivers[c]}")
+                f"channel {c!r} has multiple receivers: "
+                f"{sorted(receivers[c])}")
 
     warnings = []
     for c in chans:
