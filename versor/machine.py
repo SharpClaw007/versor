@@ -65,7 +65,8 @@ class Machine:
                  step_budget: int = DEFAULT_STEP_BUDGET,
                  max_call_depth: int = DEFAULT_MAX_CALL_DEPTH,
                  F0: Quat | None = None, P0=None, S0: float = 1.0,
-                 input=None, trace: Trace | None = None):
+                 input=None, trace: Trace | None = None,
+                 memory: dict | None = None, chain0: int = 0):
         self.program = program
         self.decoder = get_decoder(decoder or program.decoder)
         self.step_budget = step_budget
@@ -78,15 +79,18 @@ class Machine:
         self.S = float(S0)  # Sim(3) scale: movement is P += S * v_raw
         self.A = np.zeros(3)
         self.R = [np.zeros(3) for _ in range(4)]
-        self.M: dict[tuple[int, int, int], np.ndarray] = {}
+        self.M: dict[tuple[int, int, int], np.ndarray] = (
+            memory if memory is not None else {})
         self.CS: list = []
         self.AUX: list = []
         self.DS: list[np.ndarray] = []  # data stack (PUSHA/POPA, v0.4)
         self.OUT: list = []
         self.IN: list[float] = self._coerce_input(input)
 
-        self.chain = 0
-        self.vertex = program.chains[0].entry
+        if not (0 <= chain0 < len(program.chains)):
+            raise ValueError(f"chain0 {chain0} out of range")
+        self.chain = chain0
+        self.vertex = program.chains[chain0].entry
         self.steps = 0
         self.skip = False
         self.halted = False
