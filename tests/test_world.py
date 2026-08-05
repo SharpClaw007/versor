@@ -2,7 +2,9 @@
 import pytest
 
 from versor.builder import ProgramBuilder
+from versor.loader import MachineSpec
 from versor.machine import Machine
+from versor.world import World, run_world
 
 
 def _store_then_halt():
@@ -44,3 +46,68 @@ def test_chain0_out_of_range_raises():
         Machine(prog, chain0=1)
     with pytest.raises(ValueError):
         Machine(prog, chain0=-1)
+
+
+# --- World: lockstep round-robin over shared memory ---
+
+def _two_machine_prog(chain_builders):
+    """chain_builders: list of fns taking a ChainBuilder. Returns Program
+    with machines[i] entering chain i."""
+    b = ProgramBuilder("w", decoder="cubic26")
+    for f in chain_builders:
+        f(b.chain())
+    prog = b.build()
+    prog.machines = [MachineSpec(name=f"m{i}", chain=i)
+                     for i in range(len(chain_builders))]
+    return prog
+
+
+def test_round_robin_same_round_visibility():
+    # Both machines start at the same origin point (default P0/F0). Round 1:
+    # m0 runs LOADI (-> P=(3,0,0)), m1 runs NOP (-> P off toward (-1,-1,0)-ish).
+    # Round 2: m0 runs STORE 3.5 (arrival cell (-1,0,0), still holding
+    # A=(3,0,0) from the LOADI) *then*, same round, m1 runs LOAD 0.7 (arrival
+    # cell also (-1,0,0) by construction) — id order means m0's write in
+    # round 2 precedes m1's read in round 2. Magnitudes were picked by
+    # probing Machine.cell() after each step until both arrival cells
+    # coincided (see task-4 notes); this is not incidental.
+    def writer(c): c.loadi(3.0).op("STORE", 3.5); c.halt()
+    def reader(c): c.nop(); c.op("LOAD", 0.7); c.out(); c.halt()
+    prog = _two_machine_prog([writer, reader])
+    r = run_world(prog)
+    assert r.machines[0].halt_reason == "HALT"
+    assert r.machines[1].halt_reason == "HALT"
+    assert r.machines[1].out[0] == pytest.approx(3.0)
+
+
+def test_deterministic():
+    prog = _two_machine_prog([lambda c: c.loadi(1).out().halt(),
+                              lambda c: c.loadi(2).out().halt()])
+    r1, r2 = run_world(prog), run_world(prog)
+    assert [m.out for m in r1.machines] == [m.out for m in r2.machines]
+    assert r1.rounds == r2.rounds
+
+
+def test_fault_isolation():
+    def faulter(c): c.ret()                     # StackUnderflow immediately
+    def worker(c): c.loadi(5).out(); c.halt()
+    r = run_world(_two_machine_prog([faulter, worker]))
+    assert r.machines[0].halt_reason.startswith("fault: StackUnderflow")
+    assert r.machines[1].out[0] == pytest.approx(5.0)
+    assert r.machines[1].halt_reason == "HALT"  # actual HALT reason (isa.py)
+
+
+def test_deadlock_exhausts_budgets():
+    def spinner(c):
+        c.label("top").nop().op("NOP", 1.0, to="top")
+    r = run_world(_two_machine_prog([spinner, spinner]), step_budget=200)
+    assert all(m.halt_reason == "fault: StepBudgetExhausted"
+               for m in r.machines)
+
+
+def test_single_machine_world_matches_plain_run():
+    from versor.machine import run_program
+    b = ProgramBuilder("w")
+    b.chain().loadi(4).out().halt()
+    prog = b.build()
+    assert run_world(prog).machines[0].out == run_program(prog).out
