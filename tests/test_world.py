@@ -139,3 +139,79 @@ def test_non_versor_fault_escapes(monkeypatch):
                               lambda c: c.loadi(2).out().halt()])
     with pytest.raises(RuntimeError):
         run_world(prog)
+
+
+# --- CLI: multi-machine `versor run` ---
+
+def test_cli_multi_machine_output(tmp_path, capsys):
+    from versor import cli, loader
+    b = ProgramBuilder("w")
+    b.chain().loadi(1).out().halt()
+    b.chain().loadi(2).out().halt()
+    prog = b.build()
+    prog.machines = [MachineSpec(name="alice", chain=0),
+                     MachineSpec(name="bob", chain=1)]
+    p = tmp_path / "multi.vsr"
+    loader.save(prog, str(p))
+    assert cli.main(["run", str(p)]) == 0
+    out = capsys.readouterr().out
+    assert "[alice] 1" in out and "[bob] 2" in out
+
+
+def test_cli_multi_machine_reports_per_machine_halt_reason(tmp_path, capsys):
+    from versor import cli, loader
+    b = ProgramBuilder("w")
+    b.chain().ret()                       # StackUnderflow immediately
+    b.chain().loadi(5).out().halt()
+    prog = b.build()
+    prog.machines = [MachineSpec(name="faulter", chain=0),
+                     MachineSpec(name="worker", chain=1)]
+    p = tmp_path / "multi_fault.vsr"
+    loader.save(prog, str(p))
+    cli.main(["run", str(p)])
+    err = capsys.readouterr().err
+    assert "[faulter] halted: fault: StackUnderflow" in err
+    assert "[worker] halted: HALT" in err
+
+
+def test_cli_multi_machine_input_is_per_machine(tmp_path, capsys):
+    from versor import cli, loader
+    b = ProgramBuilder("w", decoder="icosa32")
+    b.chain().inp().out().halt()
+    b.chain().inp().out().halt()
+    prog = b.build()
+    prog.machines = [MachineSpec(name="a", chain=0),
+                     MachineSpec(name="b", chain=1)]
+    p = tmp_path / "multi_input.vsr"
+    loader.save(prog, str(p))
+    assert cli.main(["run", str(p), "--input", "11", "--input", "22"]) == 0
+    out = capsys.readouterr().out
+    assert "[a] 11" in out and "[b] 22" in out
+
+
+def test_cli_multi_machine_trace_notice_does_not_crash(tmp_path, capsys):
+    from versor import cli, loader
+    b = ProgramBuilder("w")
+    b.chain().loadi(1).out().halt()
+    b.chain().loadi(2).out().halt()
+    prog = b.build()
+    prog.machines = [MachineSpec(name="alice", chain=0),
+                     MachineSpec(name="bob", chain=1)]
+    p = tmp_path / "multi_trace.vsr"
+    loader.save(prog, str(p))
+    assert cli.main(["run", str(p), "--trace", str(tmp_path / "out.png")]) == 0
+    err = capsys.readouterr().err
+    assert "viz support" in err
+    assert not (tmp_path / "out.png").exists()
+
+
+def test_cli_single_machine_input_unchanged(tmp_path, capsys):
+    from versor import cli, loader
+    b = ProgramBuilder("w", decoder="icosa32")
+    b.chain().inp().out().halt()
+    prog = b.build()
+    p = tmp_path / "single_input.vsr"
+    loader.save(prog, str(p))
+    assert cli.main(["run", str(p), "--input", "9,10"]) == 0
+    out = capsys.readouterr().out
+    assert out.strip() == "9"
