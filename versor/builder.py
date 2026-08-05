@@ -298,6 +298,7 @@ class ProgramBuilder:
         self._dirs = _mnemonic_dirs(decoder)  # validates the decoder name
         self.chains: list[ChainBuilder] = []
         self.machines: list[MachineSpec] = []
+        self.extra_warnings: list[str] = []  # e.g. VHL's unpaired-channel checks
 
     def chain(self, comment: str = "") -> ChainBuilder:
         cb = ChainBuilder(len(self.chains), comment, self._dirs)
@@ -322,7 +323,10 @@ class ProgramBuilder:
 
     def build(self) -> Program:
         """Build and validate (runs the same validation + lint as the loader)."""
-        return from_dict(self.to_dict())
+        prog = from_dict(self.to_dict())
+        if self.extra_warnings:
+            prog.warnings.extend(self.extra_warnings)
+        return prog
 
     def save(self, path: str) -> Program:
         import json

@@ -38,12 +38,16 @@ import numpy as np
 
 from .builder import ChainBuilder, ProgramBuilder, arm
 from .errors import LoadError
+from .loader import MachineSpec
 from .route import route
 
 NUM_RE = r"\d+(?:\.\d+)?"
 TOKEN_RE = re.compile(rf"\s*({NUM_RE}|[A-Za-z_]\w*|[(),+\-*={{}}])")
 KEYWORDS = {"let", "print", "repeat", "while", "if", "else", "fn", "return",
-            "input"}
+            "input", "chan", "machine", "send", "recv"}
+
+MAX_MACHINES = 16
+MAX_CHANNELS = 64
 
 
 class CompileError(LoadError):
@@ -137,6 +141,15 @@ class _ExprParser:
             if self.take() != ")":
                 raise _err(self.ln, "input takes no arguments: input()")
             return ("inp",)
+        if tok == "recv" and self.peek() == "(":
+            self.take()
+            name_tok = self.take()
+            if (name_tok is None or not re.fullmatch(r"[A-Za-z_]\w*", name_tok)
+                    or name_tok in KEYWORDS):
+                raise _err(self.ln, "expected: recv(CHAN)")
+            if self.take() != ")":
+                raise _err(self.ln, "expected: recv(CHAN)")
+            return ("recv", name_tok)
         if re.fullmatch(r"[A-Za-z_]\w*", tok) and tok not in KEYWORDS:
             if self.peek() == "(":
                 self.take()
@@ -158,14 +171,42 @@ class _ExprParser:
 
 # ---------- parsing to statement lists ----------
 
+def _finish_block_header(tokens_after_open: list[str], ln: int,
+                          body: list[tuple], in_fn: bool) -> bool:
+    """Handle whatever follows a fn/machine header's opening '{'. Either
+    nothing (standard multi-line block: caller keeps capturing subsequent
+    lines into `body`) or an inline single statement plus the matching '}'
+    (the whole block written on one line, e.g. `fn f(x) { return x }`).
+    Returns True iff the caller should keep capturing (multi-line form)."""
+    if not tokens_after_open:
+        return True
+    if tokens_after_open[-1] != "}":
+        raise _err(ln, "expected a matching '}' to close the block")
+    inline = tokens_after_open[:-1]
+    if inline:
+        kind = _classify(inline, ln, in_fn=in_fn)
+        if kind[0] in ("repeat", "while", "if"):
+            raise _err(ln, "an inline block body cannot open a nested "
+                           "block — use the multi-line form")
+        body.append(kind)
+    return False
+
+
 def _parse_units(src: str):
-    """Split source into main statements + {fn name: (params, stmts, ln)}.
-    Statements: (kind, ...); block structure stays flat with begin/close."""
+    """Split source into main statements + {fn name: (params, stmts, ln)} +
+    declared channel names + machine blocks.
+    Statements: (kind, ...); block structure stays flat with begin/close.
+    Sequential files (no `machine` blocks) get chans == [] and
+    machines == [], with `main` populated exactly as in v1-v3."""
     main: list[tuple] = []
     fns: dict[str, tuple] = {}
+    chans: list[str] = []
+    machines: list[tuple] = []       # (name, stmts, decl_ln)
+    seen_machines: set[str] = set()
     target = main            # where statements currently go
-    fn_depth = 0             # brace depth inside a fn body
-    block_depth = 0          # brace depth in the current target
+    fn_depth = 0              # brace depth inside a fn body
+    machine_depth = 0         # brace depth inside a machine body
+    block_depth = 0           # brace depth in the current target
 
     for ln, raw in enumerate(src.splitlines(), 1):
         line = raw.split("#", 1)[0].strip()
@@ -173,20 +214,58 @@ def _parse_units(src: str):
             continue
         tokens = _tokenize(line, ln)
 
+        if tokens[0] == "chan":
+            if target is not main or block_depth:
+                raise _err(ln, "chan must be declared at top level")
+            if (len(tokens) != 2 or not re.fullmatch(r"[A-Za-z_]\w*", tokens[1])
+                    or tokens[1] in KEYWORDS):
+                raise _err(ln, "expected: chan NAME")
+            name = tokens[1]
+            if name in chans:
+                raise _err(ln, f"duplicate channel {name!r}")
+            chans.append(name)
+            continue
+
+        if tokens[0] == "machine":
+            if target is not main:
+                raise _err(ln, "nested machine is not allowed")
+            if block_depth:
+                raise _err(ln, "machine must be declared at top level")
+            if len(tokens) < 3 or tokens[2] != "{":
+                raise _err(ln, "expected: machine NAME {")
+            name = tokens[1]
+            if name in KEYWORDS or not re.fullmatch(r"[A-Za-z_]\w*", name):
+                raise _err(ln, f"bad machine name {name!r}")
+            if name in seen_machines:
+                raise _err(ln, f"duplicate machine {name!r}")
+            seen_machines.add(name)
+            body: list[tuple] = []
+            machines.append((name, body, ln))
+            if _finish_block_header(tokens[3:], ln, body, in_fn=False):
+                target = body
+                machine_depth = 1
+            continue
+
         if tokens[0] == "fn":
             if target is not main:
                 raise _err(ln, "nested fn is not allowed")
             if block_depth:
                 raise _err(ln, "fn must be declared at top level")
-            if (len(tokens) < 5 or tokens[2] != "(" or tokens[-1] != "{"
-                    or tokens[-2] != ")"):
+            if len(tokens) < 5 or tokens[2] != "(":
+                raise _err(ln, "expected: fn NAME(a, b, ...) {")
+            try:
+                close_paren = tokens.index(")", 3)
+            except ValueError:
+                raise _err(ln, "expected: fn NAME(a, b, ...) {")
+            if (close_paren + 1 >= len(tokens)
+                    or tokens[close_paren + 1] != "{"):
                 raise _err(ln, "expected: fn NAME(a, b, ...) {")
             name = tokens[1]
             if name in KEYWORDS or not re.fullmatch(r"[A-Za-z_]\w*", name):
                 raise _err(ln, f"bad function name {name!r}")
             if name in fns:
                 raise _err(ln, f"duplicate function {name!r}")
-            params = [t for t in tokens[3:-2] if t != ","]
+            params = [t for t in tokens[3:close_paren] if t != ","]
             if any(not re.fullmatch(r"[A-Za-z_]\w*", p) or p in KEYWORDS
                    for p in params):
                 raise _err(ln, "parameters must be plain names")
@@ -194,17 +273,23 @@ def _parse_units(src: str):
                 raise _err(ln, "duplicate parameter names")
             body: list[tuple] = []
             fns[name] = (params, body, ln)
-            target = body
-            fn_depth = 1
+            if _finish_block_header(tokens[close_paren + 2:], ln, body,
+                                     in_fn=True):
+                target = body
+                fn_depth = 1
             continue
 
-        if tokens == ["}"] and target is not main and fn_depth == 1 \
-                and block_depth == 0:
-            target = main
-            fn_depth = 0
-            continue
+        if tokens == ["}"] and target is not main and block_depth == 0:
+            if fn_depth == 1:
+                target = main
+                fn_depth = 0
+                continue
+            if machine_depth == 1:
+                target = main
+                machine_depth = 0
+                continue
 
-        kind = _classify(tokens, ln, in_fn=target is not main)
+        kind = _classify(tokens, ln, in_fn=fn_depth == 1)
         target.append(kind)
         if kind[0] in ("repeat", "while", "if"):
             block_depth += 1
@@ -216,8 +301,12 @@ def _parse_units(src: str):
         # 'else' closes one block and opens another: depth unchanged
 
     if target is not main:
-        raise CompileError("unclosed fn body at end of file")
-    return main, fns
+        what = "machine" if machine_depth else "fn"
+        raise CompileError(f"unclosed {what} body at end of file")
+    if machines and main:
+        raise CompileError(
+            "top-level statements cannot mix with machine blocks")
+    return main, fns, chans, machines
 
 
 def _classify(tokens: list[str], ln: int, in_fn: bool) -> tuple:
@@ -243,8 +332,17 @@ def _classify(tokens: list[str], ln: int, in_fn: bool) -> tuple:
         if tokens[-1] != "{":
             raise _err(ln, f"expected: {head} expr {{")
         return (head, _ExprParser(tokens[1:-1], ln).parse(), ln)
+    if head == "send":
+        if (len(tokens) < 6 or tokens[1] != "(" or tokens[-1] != ")"
+                or not re.fullmatch(r"[A-Za-z_]\w*", tokens[2])
+                or tokens[2] in KEYWORDS or tokens[3] != ","):
+            raise _err(ln, "expected: send(CHAN, expr)")
+        chan_name = tokens[2]
+        node = _ExprParser(tokens[4:-1], ln).parse()
+        return ("send", chan_name, node, ln)
     raise _err(ln, f"unknown statement {head!r} "
-                   "(statements: let, print, repeat, while, if, fn, return)")
+                   "(statements: let, print, repeat, while, if, fn, return, "
+                   "send)")
 
 
 def _uses_extended(node) -> bool:
@@ -259,6 +357,44 @@ def _stmts_use_extended(stmts) -> bool:
             if isinstance(part, tuple) and _uses_extended(part):
                 return True
     return False
+
+
+def _walk_expr(node):
+    """Yield `node` and every descendant expr node (call args included —
+    those live in a list, not the tuple positions the other node kinds use)."""
+    yield node
+    if node[0] == "call":
+        for arg in node[2]:
+            yield from _walk_expr(arg)
+    else:
+        for part in node[1:]:
+            if isinstance(part, tuple):
+                yield from _walk_expr(part)
+
+
+def _channel_roles(stmts):
+    """Yield (role, chan_name, ln) for every send/recv reachable from a flat
+    statement list — a machine body, in concurrent mode. `send` is itself a
+    sender use; its value expression (and any let/print/return/condition
+    expression) is walked for nested `recv` receiver uses."""
+    for s in stmts:
+        kind, ln = s[0], s[-1]
+        expr = None
+        if kind == "let":
+            expr = s[2]
+        elif kind in ("print", "return", "repeat", "while", "if"):
+            expr = s[1]
+        elif kind == "send":
+            yield ("sender", s[1], ln)
+            expr = s[2]
+        if expr is not None:
+            for n in _walk_expr(expr):
+                if n[0] == "recv":
+                    yield ("receiver", n[1], ln)
+
+
+def _stmts_use_channel(stmts) -> bool:
+    return next(_channel_roles(stmts), None) is not None
 
 
 # ---------- code generation ----------
@@ -306,7 +442,9 @@ class _TrackedChain(ChainBuilder):
 
 class _ChainCompiler:
     def __init__(self, chain, fn_ids: dict[str, tuple[int, int]],
-                 decoder: str = "cubic26", track: bool = False):
+                 decoder: str = "cubic26", track: bool = False,
+                 origin: np.ndarray | None = None,
+                 spill_base: np.ndarray | None = None):
         self.c = chain
         self.fn_ids = fn_ids  # name -> (chain id, arity)
         self.decoder = decoder
@@ -315,9 +453,12 @@ class _ChainCompiler:
         self.owners: dict[int, str] = {}
         self.label_n = 0
         self.track = track
-        self.pos = np.zeros(3) if track else None
+        origin = np.zeros(3) if origin is None else np.asarray(origin, dtype=float)
+        self.pos = origin.copy() if track else None
         self.labels_pos: dict[str, np.ndarray | None] = {}
         self.n_slots = 0
+        self.spill_base = (SPILL_BASE if spill_base is None
+                            else np.asarray(spill_base, dtype=float))
         if track and isinstance(chain, _TrackedChain):
             chain.tracker = self
 
@@ -353,7 +494,7 @@ class _ChainCompiler:
     # --- spill slots ---
 
     def slot_center(self, k: int) -> np.ndarray:
-        return SPILL_BASE + np.array([SPILL_STRIDE * k + 0.5, 0.5, 0.5])
+        return self.spill_base + np.array([SPILL_STRIDE * k + 0.5, 0.5, 0.5])
 
     def store_a_to_slot(self, k: int, ln: int):
         """A (live) -> M[slot k]. Parks A on the data stack while routing."""
@@ -742,8 +883,101 @@ def _main_var_count(stmts) -> int:
     return len({s[1] for s in stmts if s[0] == "let"})
 
 
+def _compile_fns(b: ProgramBuilder, fns: dict, fn_ids: dict, decoder: str):
+    """Compile every fn body to its own chain (unchanged codegen: fns never
+    spill, so no origin/spill_base needed — track stays False)."""
+    for name, (params, body, decl_ln) in fns.items():
+        chain = b.chain(f"fn {name}")
+        fc = _ChainCompiler(chain, fn_ids, decoder=decoder)
+        exit_label = "fnexit"
+        # parameters arrive on the data stack, last argument on top
+        for p in reversed(params):
+            r = fc.alloc(f"param {p}", decl_ln)
+            fc.vars[p] = ("reg", r)
+            fc.c.popa().movr(r)
+        fc.run(body, fn_exit=exit_label)
+        if not body or body[-1][0] != "return":
+            fc.zero_a(decl_ln)  # fell off the end: return 0
+            fc.c.pusha()
+            fc.c.op("NOP", 1.0, to=exit_label)
+        fc.c.at(exit_label)
+        fc.c.ret()
+
+
+def _compile_concurrent(fns: dict, chans: list[str],
+                         machines: list[tuple]) -> ProgramBuilder:
+    """Compile `machine` blocks: chain i (i < n_machines) is machine i's
+    main, fn chains follow at offset n_machines. Channel declarations are
+    checked for SPSC (one sender, one receiver) but send/recv codegen is
+    Task 8 — machine bodies using them still parse and check here, they just
+    don't reach code generation in this task's tests."""
+    n_machines = len(machines)
+    if n_machines > MAX_MACHINES:
+        raise CompileError(
+            f"too many machines ({n_machines}); limit is {MAX_MACHINES}")
+    if len(chans) > MAX_CHANNELS:
+        raise CompileError(
+            f"too many channels ({len(chans)}); limit is {MAX_CHANNELS}")
+
+    chan_set = set(chans)
+    senders: dict[str, list[str]] = {c: [] for c in chans}
+    receivers: dict[str, list[str]] = {c: [] for c in chans}
+    for name, stmts, _decl_ln in machines:
+        for role, chan_name, ln in _channel_roles(stmts):
+            if chan_name not in chan_set:
+                raise _err(ln, f"undeclared channel {chan_name!r}")
+            (senders if role == "sender" else receivers)[chan_name].append(name)
+
+    for c in chans:
+        if len(senders[c]) > 1:
+            raise CompileError(
+                f"channel {c!r} has multiple senders: {senders[c]}")
+        if len(receivers[c]) > 1:
+            raise CompileError(
+                f"channel {c!r} has multiple receivers: {receivers[c]}")
+
+    warnings = []
+    for c in chans:
+        if senders[c] and not receivers[c]:
+            warnings.append(f"channel {c!r} has a sender but no receiver")
+        elif receivers[c] and not senders[c]:
+            warnings.append(f"channel {c!r} has a receiver but no sender")
+
+    decoder = "icosa32"
+    b = ProgramBuilder("vhl", decoder=decoder)
+    b.extra_warnings = warnings
+    fn_ids = {name: (n_machines + j, len(params))
+              for j, (name, (params, _b, _ln)) in enumerate(fns.items())}
+
+    for i, (name, stmts, _decl_ln) in enumerate(machines):
+        origin = np.array([0.0, 10.0 * i, 0.0])
+        spill_base = SPILL_BASE + np.array([0.0, -10.0 * i, 0.0])
+        chain = _TrackedChain(i, name, b._dirs)
+        b.chains.append(chain)
+        mc = _ChainCompiler(chain, fn_ids, decoder=decoder, track=True,
+                             origin=origin, spill_base=spill_base)
+        mc.c.loadi(1).movr(0)  # R0 = unit, reserved (shared by all chains)
+        mc.run(stmts)
+        mc.c.halt()
+        b.machines.append(MachineSpec(name=name, chain=i, P0=list(origin)))
+
+    _compile_fns(b, fns, fn_ids, decoder)
+    return b
+
+
 def compile_vhl(src: str) -> ProgramBuilder:
-    main_stmts, fns = _parse_units(src)
+    main_stmts, fns, chans, machines = _parse_units(src)
+
+    if machines:
+        return _compile_concurrent(fns, chans, machines)
+
+    if chans:
+        raise CompileError("chan declared with no machine blocks")
+    if _stmts_use_channel(main_stmts) or any(
+            _stmts_use_channel(body) for _, body, _ in fns.values()):
+        raise CompileError(
+            "send/recv require a machine block (concurrent mode)")
+
     will_spill = _main_var_count(main_stmts) > 3
     extended = (will_spill or bool(fns) or _stmts_use_extended(main_stmts)
                 or any(_stmts_use_extended(body) for _, body, _ in fns.values()))
@@ -763,23 +997,7 @@ def compile_vhl(src: str) -> ProgramBuilder:
     mc.run(main_stmts)
     mc.c.halt()
 
-    for name, (params, body, decl_ln) in fns.items():
-        chain = b.chain(f"fn {name}")
-        fc = _ChainCompiler(chain, fn_ids, decoder=decoder)
-        exit_label = "fnexit"
-        # parameters arrive on the data stack, last argument on top
-        for p in reversed(params):
-            r = fc.alloc(f"param {p}", decl_ln)
-            fc.vars[p] = ("reg", r)
-            fc.c.popa().movr(r)
-        fc.run(body, fn_exit=exit_label)
-        if not body or body[-1][0] != "return":
-            fc.zero_a(decl_ln)  # fell off the end: return 0
-            fc.c.pusha()
-            fc.c.op("NOP", 1.0, to=exit_label)
-        fc.c.at(exit_label)
-        fc.c.ret()
-
+    _compile_fns(b, fns, fn_ids, decoder)
     return b
 
 
