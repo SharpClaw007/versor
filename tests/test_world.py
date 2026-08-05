@@ -1,10 +1,8 @@
 """World: N machines, lockstep round-robin, one shared lattice memory."""
-import numpy as np
 import pytest
 
 from versor.builder import ProgramBuilder
 from versor.machine import Machine
-from versor.errors import VersorFault
 
 
 def _store_then_halt():
@@ -38,3 +36,11 @@ def test_defaults_unchanged():
     prog = _store_then_halt()
     m = Machine(prog)
     assert m.M == {} and m.chain == 0
+
+
+def test_chain0_out_of_range_raises():
+    prog = _store_then_halt()
+    with pytest.raises(ValueError):
+        Machine(prog, chain0=1)
+    with pytest.raises(ValueError):
+        Machine(prog, chain0=-1)
