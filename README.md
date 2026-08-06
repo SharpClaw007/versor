@@ -78,10 +78,16 @@ screw motions, and the geometry of program space — is worked out in the
 - **Assembler** — a text syntax (`.vasm`) with labels, named chains, guard
   shorthand, and `pi`-expression angles; `versor asm` compiles it to `.vsr`,
   and `versor run` executes it directly.
-- **VHL** — a tiny high-level language (`let` / `print` / `repeat` with full
-  expression arithmetic) compiling to chains; register allocation is a
-  3-slot pool because spilling to positional memory is literally a
-  path-planning problem (`versor/vhl.py`).
+- **VHL** — a tiny high-level language (`let` / `print` / `while` / `if` /
+  `repeat`, functions with recursion, `input()`) compiling to chains; register
+  allocation is a 3-slot pool and spilling is literally a path-planning
+  problem, so the compiler routes to spatial memory with harmless mover
+  instructions (`versor/vhl.py`, `versor/route.py`).
+- **Many machines, one space** — machines share the lattice and step lockstep
+  round-robin, which makes the world a deterministic sequential
+  machine over the product state. VHL wires them with blocking SPSC channels
+  built from two cells; a blocked machine *orbits* its mailbox
+  (`versor/world.py`, whitepaper §13).
 - **Browser playground** — the interpreter and assembler ported to JS
   ([bit-parity with Python enforced in CI](docs/playground/test/)), with an
   orbitable three.js trace, live frame triad, and step/opcode/OUT HUD.
@@ -162,10 +168,13 @@ versor/
 ├── decode.py      # Pluggable decoders: cubic26, icosa32, sphere26
 ├── isa.py         # Opcode table: sign triple -> handler
 ├── machine.py     # Machine state + step() + run()
+├── world.py       # N machines, one lattice, lockstep round-robin
 ├── loader.py      # .vsr JSON <-> chain graphs, validation, lint
 ├── builder.py     # Fluent authoring API with frame tracking
 ├── asm.py         # .vasm text assembler (front-end over the builder)
-├── vhl.py         # VHL: let/print/repeat -> chains
+├── vhl.py         # VHL: let/print/while/fn/machine+chan -> chains
+├── route.py       # Harmless-mover path planning for spills and channels
+├── clone.py       # Orientation-specialized chain cloning (whitepaper 12.1)
 ├── minsky.py      # Two-counter Minsky machines -> chains (spec Q1)
 ├── interp.py      # Program-space lerp + interpolant classification
 ├── synth.py       # Robustness maps + (1+lambda) evolutionary search
@@ -177,7 +186,7 @@ versor/
 docs/
 ├── whitepaper.md  # The mathematics (+ calcs.py reproducing every number)
 └── playground/    # Browser playground: JS port + three.js, parity-tested
-tests/             # 172 tests: everything above, incl. milestone acceptance
+tests/             # 414 tests: everything above, incl. milestone acceptance
 examples/          # .vsr / .vasm / .vhl programs, renders, demo scripts
 tools/             # sphere26 optimizer, golden-file generator
 tooling/           # .vasm TextMate grammar
@@ -211,7 +220,8 @@ The one-page language manual is [`docs/reference.md`](docs/reference.md).
 | `python -m versor run FILE.vsr --trace out.png`| Also render the executed path            |
 | `python -m versor run FILE.vsr --animate out.gif` | Execution GIF (cursor, frame triad, HUD); `--fps`, `--spin` |
 | `python -m versor run FILE.vsr --decoder icosa32` | Override the program's decoder        |
-| `python -m versor run FILE.vsr --input 6,7`    | Feed scalars to `INP` (`--input-text` for chars) |
+| `python -m versor run FILE.vsr --input 6,7`    | Feed scalars to `INP` (`--input-text` for chars); repeat the flag to feed each machine |
+| `python -m versor run multi.vhl`               | Multi-machine program: labeled `[name]` output, one world |
 | `python -m versor asm FILE.vasm [-o out.vsr]`  | Assemble Versor assembly to `.vsr`       |
 | `python -m versor vhl FILE.vhl [-o out.vsr]`   | Compile VHL to `.vsr` (run also takes `.vhl`) |
 | `python -m versor export FILE --gcode/--obj/--stl` | Toolpath / mesh export of a run      |
@@ -359,6 +369,85 @@ at 1/√2 scale, turn −90°, recurse, turn 45°), which faults if run directly
 `specialize()` expands 8 chains into 31 orientation clones and the fractal
 draws itself: cloning × the Sim(3) scale channel, composed.</sub>
 
+## Concurrency: many machines, one space
+
+A program can declare several machines (VHL caps its `machine` blocks at 16)
+sharing one lattice. They step **lockstep round-robin** — one
+`step()` each per round, in declaration order — so the world is a
+deterministic sequential machine over the product state: same program, same
+interleaving, every run, down to the round. A write by machine *i* is visible
+to *j > i* in the same round and to everyone in the next; a faulting machine
+halts alone. That is the entire memory model (`versor/world.py`, whitepaper
+§13).
+
+VHL wires machines together with blocking single-producer/single-consumer
+channels, and a channel is not a primitive — it is **two lattice cells**, a
+flag and a data word, at an address every machine agrees on. Two consequences
+fall straight out of the geometry:
+
+- **A message is a journey.** Memory is position, so neither party can touch
+  the mailbox without walking to it. The compiler's layout stops being an
+  allocation table and becomes a floorplan: private compute regions, private
+  spill arenas, one shared channel band 424 units away.
+- **Waiting is orbiting.** A blocked machine is not stopped — nothing can stop
+  it — so it runs a displacement-closed 8-instruction lap around the flag cell,
+  re-reading it each time. Deadlock is two orbits that never break: visible in
+  a render as periodic motion, and terminating in `StepBudgetExhausted` rather
+  than hanging.
+
+```
+# examples/relay.vhl — alice counts down; bob prints what it receives
+# and echoes it back, until alice signals done by sending 0.
+chan fwd
+chan back
+machine alice {
+    let n = 3
+    while n {
+        send(fwd, n)
+        let n = recv(back) - 1
+    }
+    send(fwd, 0)
+}
+machine bob {
+    let going = 1
+    while going {
+        let x = recv(fwd)
+        if x {
+            print x
+            send(back, x)
+        } else {
+            let going = 0
+        }
+    }
+}
+```
+
+```bash
+$ python -m versor run examples/relay.vhl
+-- [alice] halted: HALT after 418 steps
+-- [alice] net displacement: (299.566, -300.077, 0.143178)
+[bob] 3
+[bob] 2
+[bob] 1
+-- [bob] halted: HALT after 476 steps
+-- [bob] net displacement: (299.566, -320.077, 0.143178)
+```
+
+476 rounds to relay three numbers, because the handshake is *physical*.
+`--trace out.png` draws every machine in one scene, and `--input` repeats
+(the *i*-th use feeds machine *i*). Assembly gets the same world through a
+`.machine NAME CHAIN [at x y z]` directive, and `.vsr` files carry a
+`machines` array.
+
+<img src="examples/renders/relay.png" alt="Trace of relay.vhl: two nearly coincident polylines forming a long thin triangle between the compute origin, the channel band, and the spill arena" width="70%" />
+
+<sub><b>relay.vhl</b> — the commute, drawn. The green dot is where both
+machines start; the far vertex up-left is the shared channel band at
+<i>x</i> ≈ −300, <i>y</i> ≈ 300, and the red end marker down-right is the
+private spill arena at <i>x</i> ≈ 300, <i>y</i> ≈ −300. alice (blue) is almost
+entirely hidden under bob (orange): both walk the same routes, because the
+floorplan is the same for both.</sub>
+
 ## M6 — the icosahedral dialect & program interpolation
 
 **`icosa32` decoder.** Icosahedral symmetry has orbit sizes 12/20/30, so a
@@ -401,7 +490,9 @@ decodes as PROJ — a different program with identical behavior. Regenerate with
 
 ### Beyond the spec
 
-`.vasm` assembler · VHL compiler · `sphere26` optimized decoder · mechanized
+`.vasm` assembler · VHL compiler (functions, recursion, routed register
+spilling) · orientation-specialized chain cloning · concurrent machines with
+SPSC channels · `sphere26` optimized decoder · mechanized
 Minsky reduction (Turing completeness, spec Q1) · robustness maps +
 evolutionary synthesis · G-code/OBJ/STL export ·
 [browser playground](https://sharpclaw007.github.io/versor/playground/)

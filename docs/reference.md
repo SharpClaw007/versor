@@ -41,6 +41,17 @@ displacement in A and restores F and s — never P.
 CALL the same way. Operands are magnitudes, hence strictly positive; there
 are no negative immediates (use SUB).
 
+**Worlds (v0.5):** a program may declare several machines (`.machine` in
+`.vasm`, `machine` blocks in VHL — VHL caps itself at 16; `.vasm`/`.vsr` do
+not). They share the memory `M` and nothing else
+— separate pose, accumulator, registers, stacks, IN/OUT. A *round* steps every
+non-halted machine exactly once in machine-id order, so machine `i`'s write is
+visible to `j > i` in the same round and to everyone from the next round on;
+the world is a deterministic sequential machine over the product state and a
+faulting machine halts alone. The atomic unit is one `step()` — normally one
+instruction, but an `EXEC` chain executes up to 65 with nothing interleaved.
+Details in [whitepaper §13](whitepaper.md#13-concurrent-machines).
+
 ## Opcodes
 
 Directions are frame-local sign triples (cubic26 cone centers); the four
@@ -115,6 +126,9 @@ loop:   OUT                  ; label: names the vertex before the next op
         BR -x: HALT -> end, +x: NOP -> loop
 .chain fn            ; CALL fn | CALL 1 | CALL fn 0.55 (scaled)
         NOP 2                ; unlabeled branch targets = dead ends
+
+.machine alice entry            ; optional; without any .machine the whole
+.machine bob   fn at 0 10 0     ;   file is one machine on chain 0
 ```
 
 - Guards: `+x -x +y -y +z -z` or explicit `(gx,gy,gz)`.
@@ -122,6 +136,10 @@ loop:   OUT                  ; label: names the vertex before the next op
 - `-> label` on any instruction jumps (cycles without guards).
 - `SEG (x,y,z)` / `SEGRAW (x,y,z)` / `OP MNEMONIC n` escape hatches.
 - Pseudo-ops: `OUTC` (char OUT), `EXEC` (executing LOAD).
+- `.machine NAME CHAIN [at x y z]` declares a machine: its entry chain (label
+  or id) and its start position, which defaults to the origin. Declaration
+  order is machine-id order, which is round-robin order. Machines share
+  memory, so give them distinct starts unless aliasing is the point.
 
 ## VHL (`.vhl`)
 
@@ -155,6 +173,66 @@ path planning. Variables spill wholesale at loop/branch entry so their
 homes are identical at every join point. Expression temporaries never
 spill, and position (hence spilling) is lost after a function call.
 
+**Evaluation order** is not source order. Call arguments go left to right and
+`+` evaluates left then right, but `−` and variable×variable evaluate the
+**right** operand first — the general path parks the right operand in a
+register and then computes the left into A. (When one operand is already a
+register-resident variable the other side is evaluated first, whichever it
+is.) Pure arithmetic cannot tell, but a blocking `recv` can:
+`recv(c) - recv(d)` takes from `d` first, so it deadlocks against a sender
+that must fill `c` twice before `d`, while `recv(d) - recv(c)` succeeds.
+Write channel reads as separate `let`s whenever the order matters.
+
+### Concurrency (v4)
+
+```
+chan fwd                     # channels are top level; ≤ 64 of them
+chan back
+machine alice {              # ≤ 16 machines; no top-level statements
+    let n = 3                #   alongside machine blocks
+    while n {
+        send(fwd, n)         # blocking send
+        let n = recv(back) - 1
+    }
+    send(fwd, 0)
+}
+machine bob {
+    let going = 1
+    while going {
+        let x = recv(fwd)    # blocking receive
+        if x {
+            print x
+            send(back, x)
+        } else {
+            let going = 0
+        }
+    }
+}
+```
+
+- `chan`, `machine`, `send`, `recv` are **reserved words** — the one place v4
+  is not backward compatible, since a v3 program using them as variable or
+  function names no longer parses.
+- Each channel is one slot, **single producer / single consumer**: at most one
+  sending and one receiving *machine*, checked at compile time (two `send`s in
+  the same machine are fine). Multiple writers would race — see
+  [whitepaper §13.4](whitepaper.md#134-the-sender-race).
+- `send`/`recv` block by orbiting the channel's flag cell, 8 instructions per
+  look. A deadlocked world therefore does not hang: every participant burns
+  its step budget and halts with `StepBudgetExhausted`.
+- `fn` bodies may not use channels (a function shared by two machines would
+  break SPSC), and any channel operation after a function call in a machine
+  body is a `CompileError` — a call makes the position statically unknown, and
+  a channel cell has to be routed to.
+- Machines share memory but get private spill arenas; machine `i` starts at
+  `(0, 10i, 0)`.
+- Concurrent programs always compile to the `icosa32` dialect — channel codegen
+  parks values on the Versor-32 data stack — even machine blocks that never
+  touch a channel. Its cone centers are not axis-aligned, so recovering an
+  operand as `|v|` round-trips through floating point: `print 99` emits
+  `99.00000000000001`, in concurrent mode and in any other icosa32 program.
+  Round on the way out if you need exactness.
+
 ## Faults
 
 `AmbiguousDirection` · `ZeroLengthSegment` · `DivisionByZero` ·
@@ -170,3 +248,14 @@ versor run FILE[.vsr|.vasm|.vhl] [--decoder D] [--input 6,7|--input-text s]
 versor asm FILE.vasm [-o out.vsr]      versor vhl FILE.vhl [-o out.vsr]
 versor export FILE --gcode/--obj/--stl  versor lint FILE
 ```
+
+Multi-machine programs run through the world: output lines are prefixed
+`[name]`, and each machine reports its own halt reason and net displacement.
+`--steps` is a *per-machine* budget. `--trace`/`--animate` draw every machine
+in one scene, one colour each.
+
+`--input` and `--input-text` repeat: the *i*-th occurrence feeds machine *i*
+(`--input 6,7 --input 8` gives machine 0 `[6, 7]` and machine 1 `[8]`). For a
+given machine the `--input` at its index wins over the `--input-text` at that
+index; a machine past the end of both gets no input and its first `INP`
+faults.
