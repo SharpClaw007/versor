@@ -35,7 +35,10 @@ function check(program, expected, input) {
   }
 }
 
+// Entries with "machines" instead of "expected" are multi-machine (World)
+// goldens, covered by world.test.mjs.
 for (const entry of golden) {
+  if (!entry.expected) continue;
   test(`golden: ${entry.name}`, () => {
     check(fromDict(entry.program), entry.expected, entry.input);
   });

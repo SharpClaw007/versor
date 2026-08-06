@@ -316,16 +316,21 @@ export class Machine {
     this.decoder = DECODERS[opts.decoder || program.decoder || "cubic26"]();
     this.stepBudget = opts.stepBudget ?? 1_000_000;
     this.maxCallDepth = opts.maxCallDepth ?? 1024;
-    this.P = [0, 0, 0];
+    this.P = opts.P0 ? opts.P0.slice() : [0, 0, 0];
+    this._P0Start = this.P.slice();
     this.F = opts.F0 ? opts.F0.slice() : QID.slice();
     this.S = opts.S0 ?? 1.0;
     this.A = [0, 0, 0];
     this.R = [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]];
-    this.M = new Map();
+    this.M = opts.memory ?? new Map();
     this.CS = [];
     this.AUX = [];
     this.OUT = [];
-    this.chain = 0;
+    const chain0 = opts.chain0 ?? 0;
+    if (!(chain0 >= 0 && chain0 < program.chains.length)) {
+      throw new Error(`chain0 ${chain0} out of range`);
+    }
+    this.chain = chain0;
     this.vertex = 0;
     this.steps = 0;
     this.skip = false;
@@ -499,13 +504,87 @@ export class Machine {
   run() {
     while (!this.halted) this.step();
     return {
-      out: this.OUT, displacement: this.P.slice(),
+      out: this.OUT, displacement: vsub(this.P, this._P0Start),
       haltReason: this.haltReason, steps: this.steps,
     };
   }
 }
 
+// OUT buffer rendered as text: chars joined, floats one per line (mirrors
+// versor/machine.py RunResult.out_text()).
+function fmtG(x, precision) {
+  if (x === 0) return "0";
+  if (!Number.isFinite(x)) return String(x);
+  const exp = Math.floor(Math.log10(Math.abs(x)) + 1e-12);
+  if (exp < -4 || exp >= precision) {
+    let [mantissa, e] = x.toExponential(precision - 1).split("e");
+    if (mantissa.includes(".")) mantissa = mantissa.replace(/0+$/, "").replace(/\.$/, "");
+    const expNum = Number(e);
+    return `${mantissa}e${expNum >= 0 ? "+" : "-"}${String(Math.abs(expNum)).padStart(2, "0")}`;
+  }
+  let s = x.toFixed(Math.max(precision - 1 - exp, 0));
+  if (s.includes(".")) s = s.replace(/0+$/, "").replace(/\.$/, "");
+  return s;
+}
+
+export function outText(out) {
+  const lines = [];
+  let run = [];
+  for (const item of out) {
+    if (typeof item === "string") {
+      run.push(item);
+    } else {
+      if (run.length) { lines.push(run.join("")); run = []; }
+      lines.push(fmtG(item, 6));
+    }
+  }
+  if (run.length) lines.push(run.join(""));
+  return lines.join("\n");
+}
+
+// ---------- world: N machines, one shared lattice memory, lockstep
+// round-robin (see versor/world.py) ----------
+export class World {
+  constructor(prog, opts = {}) {
+    this.M = new Map();
+    this.names = prog.machines.map((s, i) => s.name || `m${i}`);
+    this.machines = prog.machines.map((s, i) => new Machine(prog, {
+      memory: this.M, chain0: s.chain, P0: s.P0, F0: s.F0, S0: s.S0,
+      input: opts.input ? opts.input[i] : undefined,
+      stepBudget: opts.stepBudget,
+    }));
+    this.rounds = 0;
+  }
+  run() {
+    while (this.machines.some((m) => !m.halted)) {
+      this.rounds += 1;
+      for (const m of this.machines) {
+        if (m.halted) continue;
+        try { m.step(); } catch (e) {
+          if (!(e instanceof VersorFault)) throw e;  // haltReason already set
+        }
+      }
+    }
+    return {
+      machines: this.machines.map((m) => ({
+        out: m.OUT, haltReason: m.haltReason, steps: m.steps,
+      })),
+      rounds: this.rounds,
+    };
+  }
+}
+
 // ---------- program model ----------
+function machineFromDict(rm, i) {
+  return {
+    name: rm.name || `m${i}`,
+    chain: rm.chain,
+    P0: rm.P0 ? rm.P0.slice() : [0, 0, 0],
+    F0: rm.F0 ? qnormalize(rm.F0.slice()) : QID.slice(),
+    S0: rm.S0 ?? 1.0,
+  };
+}
+
 export function fromDict(data) {
   const chains = [];
   for (const rc of data.chains) {
@@ -518,5 +597,8 @@ export function fromDict(data) {
     }
     chains[rc.id] = { id: rc.id, vertices, comment: rc.comment || "" };
   }
-  return { name: data.name || "", decoder: data.decoder || "cubic26", chains };
+  const machines = data.machines && data.machines.length
+    ? data.machines.map(machineFromDict)
+    : [{ name: "m0", chain: 0, P0: [0, 0, 0], F0: QID.slice(), S0: 1.0 }];
+  return { name: data.name || "", decoder: data.decoder || "cubic26", chains, machines };
 }
