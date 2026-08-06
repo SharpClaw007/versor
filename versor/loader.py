@@ -37,17 +37,44 @@ class Chain:
 
 
 @dataclass
+class MachineSpec:
+    name: str = "m0"
+    chain: int = 0
+    P0: np.ndarray = None            # zeros(3) filled in __post_init__
+    F0: tuple = (1.0, 0.0, 0.0, 0.0)  # [w, x, y, z], unit
+    S0: float = 1.0
+
+    def __post_init__(self):
+        if self.P0 is None:
+            self.P0 = np.zeros(3)
+
+
+def _default_machines() -> list[MachineSpec]:
+    return [MachineSpec()]
+
+
+@dataclass
 class Program:
     chains: list[Chain]  # index == chain id
     name: str = ""
     version: str = VERSION
     decoder: str = "cubic26"
+    machines: list[MachineSpec] = field(default_factory=_default_machines)
     warnings: list[str] = field(default_factory=list)
 
 
 def _vec3(x, what: str) -> np.ndarray:
     if not (isinstance(x, (list, tuple)) and len(x) == 3):
         raise LoadError(f"{what}: expected [x, y, z], got {x!r}")
+    try:
+        return np.array([float(c) for c in x])
+    except (TypeError, ValueError):
+        raise LoadError(f"{what}: non-numeric component in {x!r}")
+
+
+def _vec4(x, what: str) -> np.ndarray:
+    if not (isinstance(x, (list, tuple)) and len(x) == 4):
+        raise LoadError(f"{what}: expected [w, x, y, z], got {x!r}")
     try:
         return np.array([float(c) for c in x])
     except (TypeError, ValueError):
@@ -127,8 +154,48 @@ def from_dict(data: dict) -> Program:
                     f"chain {ch.id} vertex {vid}: guard on single-edge vertex "
                     f"(ignored at runtime)")
 
+    raw_machines = data.get("machines")
+    if raw_machines is None:
+        machines = _default_machines()
+    else:
+        if not isinstance(raw_machines, list) or not raw_machines:
+            raise LoadError("'machines' must be a non-empty list")
+        machines = []
+        seen_names: set[str] = set()
+        for i, rm in enumerate(raw_machines):
+            if not isinstance(rm, dict):
+                raise LoadError(f"machine {i}: expected an object, got {rm!r}")
+            mchain = rm.get("chain")
+            if not isinstance(mchain, int) or not (0 <= mchain < len(chains)):
+                raise LoadError(
+                    f"machine {i}: 'chain' must be a valid chain id, got {mchain!r}")
+            mname = str(rm.get("name", f"m{i}"))
+            if mname in seen_names:
+                raise LoadError(f"machine {i}: duplicate machine name {mname!r}")
+            seen_names.add(mname)
+            P0 = _vec3(rm["P0"], f"machine {i} P0") if "P0" in rm else np.zeros(3)
+            if "F0" in rm:
+                F0v = _vec4(rm["F0"], f"machine {i} F0")
+                fn = float(np.linalg.norm(F0v))
+                if fn < 1e-9:
+                    raise LoadError(f"machine {i}: zero F0 quaternion")
+                if abs(fn - 1.0) > 1e-6:
+                    warnings.append(
+                        f"machine {i}: F0 not unit norm (|F0| = {fn:.6g}), "
+                        f"normalizing")
+                    F0v = F0v / fn
+                F0 = tuple(float(c) for c in F0v)
+            else:
+                F0 = (1.0, 0.0, 0.0, 0.0)
+            try:
+                S0 = float(rm.get("S0", 1.0))
+            except (TypeError, ValueError):
+                raise LoadError(
+                    f"machine {i}: S0 must be a number, got {rm.get('S0')!r}")
+            machines.append(MachineSpec(name=mname, chain=mchain, P0=P0, F0=F0, S0=S0))
+
     prog = Program(chains=chains, name=name, version=version, decoder=decoder,
-                   warnings=warnings)
+                   machines=machines, warnings=warnings)
     warnings.extend(lint(prog))
     return prog
 
@@ -151,6 +218,15 @@ def lint(prog: Program) -> list[str]:
                     warnings.append(
                         f"{where}: {f.kind} under identity frame ({f.message})")
     return warnings
+
+
+def _is_default_machines(machines: list[MachineSpec]) -> bool:
+    if len(machines) != 1:
+        return False
+    m = machines[0]
+    d = MachineSpec()
+    return (m.name == d.name and m.chain == d.chain and m.S0 == d.S0
+            and np.allclose(m.P0, d.P0) and np.allclose(m.F0, d.F0))
 
 
 def to_dict(prog: Program) -> dict:
@@ -180,6 +256,16 @@ def to_dict(prog: Program) -> dict:
             }
             for ch in prog.chains
         ],
+        **({"machines": [
+            {
+                "chain": m.chain,
+                "name": m.name,
+                "P0": [float(c) for c in m.P0],
+                "F0": [float(c) for c in m.F0],
+                "S0": m.S0,
+            }
+            for m in prog.machines
+        ]} if not _is_default_machines(prog.machines) else {}),
     }
 
 

@@ -2,7 +2,7 @@
 
 *A geometric account of a language whose programs are paths.*
 
-**Version 0.1 · July 2026 · companion to [`versor-design.md`](../versor-design.md)
+**Version 0.5 · August 2026 · companion to [`versor-design.md`](../versor-design.md)
 and the reference implementation in [`versor/`](../versor)**
 
 Every numeric claim in this paper is reproduced by
@@ -25,7 +25,17 @@ mathematics that forced the resolution is given here.
 9. [Computability sketch](#9-computability-sketch)
 10. [Numerical design](#10-numerical-design)
 11. [Implementation correspondence](#11-implementation-correspondence)
-12. [Open problems](#12-open-problems)
+12. [Compiling to Versor](#12-compiling-to-versor)
+    - [12.1 Orientation-specialized chain cloning](#121-orientation-specialized-chain-cloning)
+    - [12.2 Register allocation as path planning](#122-register-allocation-as-path-planning)
+    - [12.3 The calling convention as displacement calculus](#123-the-calling-convention-as-displacement-calculus)
+13. [Concurrent machines](#13-concurrent-machines)
+    - [13.1 The world is a sequential machine](#131-the-world-is-a-sequential-machine)
+    - [13.2 Communication requires travel](#132-communication-requires-travel)
+    - [13.3 Waiting is orbiting](#133-waiting-is-orbiting)
+    - [13.4 The sender race](#134-the-sender-race)
+    - [13.5 The channel protocol](#135-the-channel-protocol)
+14. [Open problems](#14-open-problems)
 
 ---
 
@@ -540,12 +550,497 @@ The implementation's numerical rules, in terms of the structures above:
 | $\mathbb{R}^{3m}$ program space, line probes | `versor/interp.py`, `examples/interpolate.py` |
 | Wall distances & evolutionary search (§8.1) | `versor/synth.py`, `examples/synthesize.py` |
 | Minsky embedding (§9), mechanized | `versor/minsky.py`, `tests/test_minsky.py` |
+| Orientation-specialized cloning (§12.1) | `versor/clone.py` |
+| Harmless-mover routing, spill slots (§12.2) | `versor/route.py`, `versor/vhl.py` |
+| Round-robin world, product-state determinism (§13) | `versor/world.py` |
+| Channels: flag+data cells, orbit waits (§13) | `versor/vhl.py` (`emit_send`/`emit_recv`) |
 | Antipodal line packing (open problem 6) | `tools/optimize_sphere26.py` → `Sphere26` |
 | JS semantics parity (golden files) | `docs/playground/`, `tools/make_golden.py` |
 | Theorem 5 / Prop. 4 / Prop. 6 / §8 numbers as tests | `tests/` (M1, M3, M6 suites) |
 | Every number in this paper | `docs/calcs.py` |
 
-## 12. Open problems
+## 12. Compiling to Versor
+
+Sections 1–11 describe the language. This section describes what a compiler
+must do to hit it, and the three transforms below are each forced by a
+geometric fact rather than chosen for convenience: an instruction means
+different things under different orientations (§12.1), a machine must
+physically stand in an address to use it (§12.2), and a function's return
+value is a displacement (§12.3). All three ship — `versor/clone.py`,
+`versor/route.py`, and the VHL compiler in `versor/vhl.py`.
+
+### 12.1 Orientation-specialized chain cloning
+
+Theorem 5 says rotating an *entire* program is a symmetry. The compiler's
+problem is the opposite one: rotating the caller while leaving the callee's
+stored segments alone is not.
+
+A chain's edges carry raw world-space vectors decoded through the live
+frame, $Q(\rho_F^{-1}(\hat v))$ (§3). A chain authored under the identity
+frame — which is what the builder and assembler emit — therefore means what
+it says only at call sites whose live frame is the identity. Entered under
+$F$, every segment is pulled back through $\rho_F^{-1}$ and *reinterprets*:
+the same stored geometry decodes to a different opcode sequence. A chain is
+reusable exactly across call sites that share an orientation class. This is
+why v0.3b's scaled self-similar recursion works straight off (`zoom.vsr`
+never turns) while a fractal with turns does not.
+
+Guards are exempt. They are stored frame-locally and rotated forward by the
+live frame at branch time (§4), so they are the language's *intended* frame
+dependence. Only the accidental kind — opcode reinterpretation of raw
+segments — has to be compiled away.
+
+**The transform.** For each reachable pair (chain $c$, entry frame $F$)
+emit a clone $c_F$ in which every segment is conjugated,
+
+$$ v \;\longmapsto\; F v F^{-1} = \rho_F(v), $$
+
+guards are copied verbatim, and every internal `CALL` is retargeted to the
+callee's clone for the *composed* entry frame. Entry frames compose down
+the call tree: inside $c_F$, a call site at relative frame $G$ — the
+rotation $c$ has accumulated from its own entry to that vertex, computed
+under identity entry — requires the callee's clone for $FG$. The root chain
+keeps $F = 1$.
+
+> **Proposition 8 (specialization is decode-preserving).** Run $c_F$ from a
+> call site whose live frame is $F$. At the vertex whose relative frame is
+> $G$ the live frame is $FG$, and the rewritten segment decodes to
+> $$ \rho_{FG}^{-1}\big(\rho_F(v)\big) \;=\;
+>    \rho_G^{-1}\rho_F^{-1}\rho_F(v) \;=\; \rho_G^{-1}(v), $$
+> which is exactly what the original segment decodes to at that vertex
+> under identity entry — same key, same cell.
+>
+> *Proof.* $\rho$ is a homomorphism, so $\rho_{FG}^{-1} = \rho_G^{-1}\rho_F^{-1}$;
+> the middle pair cancels. Magnitudes are untouched because
+> $\rho_F \in SO(3)$ is an isometry, so the operand channel survives with
+> them — including the register index $\lfloor n \rfloor \bmod 4$ and
+> `CALL`'s fractional scale (§3, open problem 1). ∎
+
+So $c_F$ executes the authored opcode sequence, and by Proposition 6 its
+displacement is $\sum_e \rho_F(v_e) = \rho_F\big(\sum_e v_e\big)$: the
+displacement authored along the path taken, rotated by $\rho_F$ — precisely
+what a call site rotated by $F$ wants. Proposition 6 is the right tool here
+and Theorem 5 is not: the clone inherits the caller's accumulator and
+registers *unrotated*, and may touch memory, so the theorem's hypotheses
+fail at a real call site — but Proposition 6 needs none of them, holding
+along whatever path the clone actually takes.
+
+That guards are *not* rewritten is what keeps this a compiler transform
+rather than a semantic change: `add_two`'s two call sites still select
+different arms after specialization, so orientation-as-argument (§5)
+survives intact — and the path taken, hence the displacement, may genuinely
+differ between clones. What changes is that each arm now executes as
+authored, so the second call contributes $+2.5$ in the caller's frame
+instead of the $-2.5$ that raw reinterpretation produced.
+
+**Termination.** The clone set is a subset of chains $\times$ entry frames,
+and the second factor need not be finite.
+
+> **Proposition 9 (finiteness).** Let $E \subseteq SO(3)$ be the set of
+> entry frames generated from the root's identity by the composition rule.
+> Specialization terminates iff $E$ is finite, and then emits at most $|E|$
+> clones per chain. In particular it terminates whenever the group $G$
+> generated by the program's frame rotations is finite, with $|E| \le |G|$;
+> and it fails to terminate whenever some cycle of the call graph
+> accumulates a rotation of infinite order.
+>
+> *Proof.* Each entry frame is a product of frame rotations occurring in
+> the program, so $E$ lies in the submonoid they generate; when $G$ is
+> finite that submonoid is $G$ itself, giving $|E| \le |G|$, and the clone
+> set injects into chains $\times E$. Conversely let a call-graph cycle
+> carry accumulated rotation $g$ with $g^k \ne 1$ for every $k \ge 1$.
+> Traversing it $k$ times produces entry frames $F_0\,g^k$, pairwise
+> distinct since $F_0 g^j = F_0 g^k \Rightarrow g^{j-k} = 1$; so $E$ is
+> infinite. ∎
+
+Because the infinite case is a decision problem about rotation angles, the
+implementation does not attempt it: it interns frames up to the sign
+ambiguity of §2 and stops at a clone budget, reporting that the program's
+rotation angles likely generate an infinite group. The three restrictions
+it checks are exactly the conditions making the relative frame $G$ at a
+vertex well defined — no `POPF` (which makes the frame path-dependent), no
+disagreement between converging paths, and no rotation directly behind a
+`JMPZ`/`JMPP` (a skippable rotation makes the frame runtime-dependent).
+
+**Worked number: the Lévy C curve.** `levy(d)` authors $d + 1$ chains
+naively — an entry chain plus one per level, each level assuming identity
+entry and performing *turn $\pi/4$, recurse at scale $1/\sqrt2$, turn
+$3\pi/2$, recurse, turn $\pi/4$*. Run directly it faults. Its only frame
+operations are rotations about $\hat z$ by multiples of $\pi/4$, so $G$ is
+cyclic of order 8 and Proposition 9 bounds the clone set by $8(d+1)$. The
+realized count is smaller, because each level hands its callee only two
+relative frames ($\pi/4$ and $7\pi/4$) and their compositions alternate in
+parity: level 1 is entered at $\{0\}$, level 2 at $\{\pi/4, 7\pi/4\}$,
+level 3 at $\{0, \pi/2, 3\pi/2\}$, and from level 4 on the entry set
+saturates at four, swinging between the odd and the even multiples of
+$\pi/4$. Hence
+
+$$ \underbrace{1}_{\text{entry}} + 1 + 2 + 3 + 4\,(d-3) \;=\; 4d - 5
+   \qquad (d \ge 3). $$
+
+The shipped `examples/levy.vsr` is `specialize(levy(9))`: **10 naive chains
+become 31 clones**, against a group bound of 80.
+`test_clone.py::test_clone_count_exact_and_matches_shipped_example` pins
+the 31 and checks it against the file on disk.
+
+### 12.2 Register allocation as path planning
+
+Storage is four registers plus position-addressed memory (§6), and every
+instruction moves (§5). Those two facts do not compose the way they do on a
+register machine: `STORE` and `LOAD` act at the cell their own segment
+arrives in, so *to use an address you must stand in it*. Spilling is
+therefore not "emit a store" — it embeds a routing problem in
+$\mathbb{R}^3$, and the register allocator is a path planner.
+
+**Harmless movers.** The compiler needs instructions whose displacement it
+chooses and whose effect it can throw away. Park the accumulator on the
+v0.4 data stack (`PUSHA` … `POPA`) and $A$ is dead; then
+
+$$ \texttt{LOADI},\ \texttt{SCALE},\ \texttt{ADD},\ \texttt{SUB},\
+   \texttt{DOT},\ \texttt{CROSS} $$
+
+are pure movement at *any* magnitude, and `REJ` joins them below magnitude
+1. That restriction is §3's register-index channel doing double duty:
+$\lfloor n \rfloor \bmod 4 = 0$ for $n < 1$ selects $R_0$, which VHL's
+prelude holds at the unit vector, and `REJ` faults only on a *zero*
+register. Register reads cannot fault and $A$ is dead, so whatever junk the
+movers compute is irrelevant — only their geometry counts. Larger `REJ`
+displacements are chunked into sub-unit pieces to hold the index at 0.
+
+> **Proposition 10 (routability).** In every shipped decoder the seven
+> harmless movers positively span $\mathbb{R}^3$: for any target $\delta$
+> some 3-subset of them admits nonnegative coefficients realizing $\delta$
+> exactly.
+>
+> *Proof.* The ISA lays the movers out antipodally — the key triples of
+> `ADD`/`DOT`, `SUB`/`SCALE` and `CROSS`/`REJ` are exact negations,
+> $(1,1,0)/(-1,-1,0)$, $(1,-1,0)/(-1,1,0)$, $(1,0,1)/(-1,0,-1)$ — and
+> every shipped decoder's direction section is antipodal, so their cone
+> centers are three pairs $\pm a, \pm b, \pm c$. The three lines are
+> independent in each decoder ($|\det(a,b,c)| = 0.7071$ for `cubic26`,
+> $0.4702$ for `icosa32`, $0.6178$ for `sphere26`, $0.7698$ for
+> `sphere32`), so $(a, b, c)$ is a basis: write
+> $\delta = \alpha a + \beta b + \gamma c$ and replace each generator by
+> its antipode wherever the coefficient is negative. The $2^3$ sign
+> orthants are eight simplicial cones covering $\mathbb{R}^3$, each spanned
+> by a 3-subset of the movers. ∎
+
+The router does not use the proof's cone. It solves all $\binom{7}{3} = 35$
+systems (16 nondegenerate under `cubic26` and `icosa32`, 20 under the
+packed decoders), keeps the nonnegative solutions, and takes the one of
+least total magnitude — the shortest route, since magnitude is path length.
+Residuals sit at floating point ($< 10^{-9}$), several orders inside the
+$\pm 0.5$ that a unit cell affords when §6's rule of aiming at cell
+interiors is followed.
+
+**Soundness rules.** Position is now compiler-tracked state, and three
+rules follow, each with a one-line geometric reason:
+
+- **A variable's home must be invariant at join points.** A spill is
+  compiled once but executed every time control passes it, so a
+  victimization inside a loop body would on the second lap store a stale
+  register into the live slot. VHL therefore spills *wholesale* at loop
+  tops and branch entries, making the home map identical along every
+  incoming edge.
+- **Loop bodies are padded displacement-closed.** By Proposition 6 one
+  traversal adds $\delta = \sum_{e \in C} v_e$; if $\delta \ne 0$ the
+  position at the loop top depends on the trip count, which is data. The
+  compiler routes the body's tail back to the top's position so
+  $\delta = 0$ — §7's staircase deliberately flattened into a closed cycle,
+  trading the screw for a statically known address. Branch arms get the
+  same treatment and converge at a single static point.
+- **Register homes are re-read after any sub-evaluation.** Evaluating one
+  operand can itself trigger a spill, so a variable that was
+  register-resident when an expression was planned may live in memory by
+  the time its opcode is emitted; the emitter re-checks rather than trusts
+  the plan.
+
+Spill slots sit at $x$-stride 2 from $(300, -300, 0)$: far from where
+programs compute, and with an empty cell between consecutive slots so that
+no routing residue can land in a neighbour. The failure mode is honest —
+a `CALL`'s displacement is data-dependent (the callee branches), so
+position becomes statically unknown afterwards and any spill downstream is
+a `CompileError` rather than a store to a guessed address.
+
+### 12.3 The calling convention as displacement calculus
+
+§5 supplies the raw mechanism: a call executes the callee's edges under the
+caller's live frame and returns the displacement it swept, and `RET`
+restores $F$ but never $P$. VHL builds an ordinary value-returning
+convention on top of that, using the v0.4 data stack:
+
+1. the caller `PUSHA`s its live registers, then evaluates and `PUSHA`s the
+   arguments left to right;
+2. `CALL`;
+3. the callee `POPA`s its parameters right to left into its own registers —
+   the stack discipline reverses the order for free — and `PUSHA`s its
+   result; falling off the end of a body pushes $0$, so every function
+   returns a value;
+4. the caller `POPA`s the result, parks it, `POPA`s its saved registers in
+   reverse, and moves the parked result back into $A$.
+
+The inversion relative to §5 is the point. There, displacement *is* the
+return value; here it is the side effect the compiler must account for
+(§12.2), while the value travels by data stack — and Proposition 6, which
+makes the swept sum frame- and data-independent along a fixed path, is
+exactly what lets step 4's position bookkeeping be static at all.
+
+The pressure point is step 4. Restoring the saved registers needs the
+result held somewhere that is not $A$: one free register. With $R_0$
+reserved as the router's unit vector only three general registers remain,
+so a call made with enough locals live has nowhere to park. VHL reserves
+the parking register *before* emitting the call, since allocating it
+afterwards could demand a spill and the call has already made the position
+unknown; when none is available it reports a `CompileError`. This is the
+one place where the geometry defeats the standard remedy — the usual answer
+to register pressure is to spill, and spilling is precisely what an unknown
+position forbids.
+
+## 13. Concurrent machines
+
+v0.5 puts $n$ machines in one space — as many as the program declares, with
+VHL capping its own `machine` blocks at 16. They share the lattice memory of §6
+and nothing else: each carries its own pose $(P_i, F_i, s_i)$, accumulator,
+registers and stacks, and each enters the one program at its own chain. The
+scheduling model is the smallest one that exists — a fixed lockstep
+round-robin — so the interesting content below is not the concurrency model
+but what the *geometry* does to it. Two facts already established do all the
+work: memory is position, so a machine cannot read a mailbox without standing
+in it (§12.2), and a loop is a closed cycle in space (§7), so a machine that
+is waiting is a machine going in circles.
+
+### 13.1 The world is a sequential machine
+
+Write the world state as the product
+
+$$ \Sigma \;=\; \Big(M,\ (\sigma_i)_{i<n}\Big), \qquad
+   \sigma_i \;=\; (P_i, F_i, s_i, A_i, R_i, \mathrm{CS}_i, \ldots, h_i), $$
+
+where $M$ is the single shared lattice of §6 and $h_i$ is machine $i$'s halted
+flag. A **round** advances every non-halted machine by exactly one `step()`,
+in increasing machine id; the world runs rounds until every machine has
+halted.
+
+> **Proposition 11 (lockstep determinism).** Fix a program and the machines'
+> input buffers. Then the sequence of world states $\Sigma_0, \Sigma_1, \ldots$
+> is uniquely determined, and every machine's output is a pure function of
+> (program, inputs). No hypothesis about what the machines do to memory is
+> needed.
+>
+> *Proof.* Machine $i$'s transition is §4's step map with its `LOAD`/`STORE`
+> directed at the shared $M$; as a map $T_i : \Sigma \to \Sigma$ it reads and
+> writes $\sigma_i$ and $M$ only, and it is a *function* because the step map
+> is one — decode is deterministic and branch ties go to the first-listed arm
+> (§4). Let $T_i$ act as the identity when $h_i$ holds. A round is the
+> composition $T = T_{n-1} \circ \cdots \circ T_0$, a function; hence
+> $\Sigma_{r+1} = T(\Sigma_r)$ and induction from the fixed $\Sigma_0$ gives
+> the claim. Faults are not an exception: a `VersorFault` sets $h_i$ and is
+> absorbed by the world, which is just another transition — one machine's
+> fault isolates rather than stopping the world. ∎
+
+The proposition is stated about `step()`, and the distinction is load-bearing:
+**`step()`, not "one instruction", is the world's atomic unit.** A step is one
+instruction *unless* that instruction is `LOAD` with $n \ge 2$ — `EXEC` — which
+executes the arrival cell's stored vector, movement included, inside the same
+step, and nested `EXEC`s are permitted to depth 64. A single step can therefore
+run up to 65 instructions with no other machine observing any intermediate
+state. VHL never emits `EXEC` (every `LOAD` it generates carries $n = 0.5$), so
+for a VHL-compiled machine one step is exactly one instruction and rounds count
+instructions; a hand-written `.vasm` machine can use a chain of `EXEC`s as an
+atomic block, which is the only critical-section primitive the language has.
+
+> **Corollary 12 (visibility).** A write by machine $i$ in round $r$ is visible
+> to reads by machines $j > i$ in round $r$, and to every machine from round
+> $r+1$ on. It is *not* visible to $j < i$ in round $r$.
+>
+> *Proof.* $M$ is one map and the round applies $T_0, \ldots, T_{n-1}$ in that
+> order. ∎
+
+This is a memory model with no reordering, no cache and no fences, and it costs
+nothing to implement because the world is not actually parallel. What it buys
+is that a concurrency bug is a *reproducible* bug: run the world twice and the
+interleaving is identical down to the round, so a deadlock or a lost message
+is a fixed artifact of the program rather than a thing that happens on
+Tuesdays. `versor/world.py` is the whole implementation, and it fits on one
+screen.
+
+### 13.2 Communication requires travel
+
+Two machines that want to talk must agree on a cell, and by §12.2 using a cell
+means standing in it. Message passing is therefore not a primitive but a
+*journey*, and the compiler's memory layout stops being an allocation table and
+becomes a floorplan. VHL's is three slabs:
+
+| Region | Cells | Shared? |
+|---|---|---|
+| machine $i$'s home | around $(0,\ 10 i,\ 0)$ | private |
+| machine $i$'s spill arena | $(300 + 2k,\ -300 - 10 i,\ 0)$, $k = 0, 1, \ldots$ | private |
+| channel $c$ | flag $(-300 + 2c,\ 300,\ 0)$, data $(-300 + 2c,\ 300,\ 1)$ | shared |
+
+At VHL's limits of 16 machines and 64 channels the private arenas occupy the band
+$-450 \le y \le -300,\ x \ge 300$, and the shared channel arena the band
+$-300 \le x \le -174,\ y = 300,\ z \in \{0, 1\}$: disjoint, and each
+strided by 2 so that an empty column absorbs any routing residue (§12.2). A
+spill slot is per-machine private — offset in $y$ by the machine id — while a
+channel cell is at one absolute address for everyone. Channels are the only
+place in a Versor world where two machines deliberately alias.
+
+The distance from machine 0's home to channel 0's flag cell is $424.26$ units.
+A machine whose entire program is one `send` walks $1089$ units before it
+halts; one whose entire program is one `recv` walks $1100$. Those numbers do
+*not* set the latency, and the reason is §3's operand
+channel: magnitude is the immediate, so a single harmless mover crosses 424
+units as readily as it crosses one. Distance is paid in **space**, not in time.
+What is paid in time is the fixed bookkeeping of the trip — an unblocked `send`
+compiles to 23 instructions and an unblocked `recv` to 24, most of them movers
+whose only purpose is to be somewhere — plus the polling orbit of §13.3, at 8
+instructions per look. A one-message handoff between two otherwise empty
+machines settles in 44 rounds; a ping-pong over two channels (send 21, receive,
+double, send back, print) takes 91; `examples/relay.vhl`, which trades a
+counter back and forth until a sentinel arrives, takes 476.
+
+The floorplan still matters, just not for latency. Routing residue grows with
+route length — $6.4 \times 10^{-16}$ for a unit target, $1.5 \times 10^{-10}$
+for a target 1000 units out — and the $\pm 0.5$ of a unit cell is the budget it
+is spent against (§6, §10). A layout that spreads the arenas further apart buys
+isolation and pays in numerical margin.
+
+### 13.3 Waiting is orbiting
+
+`send` and `recv` block, and nothing in this world can stop a machine while it
+blocks — a round advances every non-halted machine by one step, unconditionally.
+A blocked machine therefore *runs a loop*: reload the flag cell, test it, and
+on failure come back. By §12.2's closure rule the body is padded to zero net
+displacement, and by Proposition 7 a cycle with $\delta = 0$ and no frame
+rotation is the degenerate screw: no pitch, no turn, a single closed orbit.
+Blocking, in this language, is a machine circling its mailbox.
+
+In the shipped codegen that orbit is exactly **8 instructions** — `LOAD`, the
+branch arm's `NOP`, five movers closing the cycle, and the back edge's `NOP` —
+and it returns to its start within $3 \times 10^{-16}$, some fifteen orders of
+magnitude inside the half-cell it must stay in.
+
+Closure matters more here than anywhere in §12.2. There a loop's trip count was
+data; here it is *another machine's* data — how long we wait is decided by a
+program we cannot see and did not compile against. A drifting orbit would make
+every address downstream of a `recv` depend on the other machine's timing, and
+spilling after a receive would be unsound. Displacement closure is precisely
+what lets the compiler carry a statically known position across an unbounded
+wait.
+
+Deadlock inherits the picture. Two machines each waiting on the other are two
+closed orbits that never break, and a rendered trace shows them as such: the
+trace of a deadlocked world is not empty, it is *periodic*. It also terminates
+— the machines keep spending steps, so each exhausts its budget and halts with
+`StepBudgetExhausted` rather than hanging
+(`tests/test_vhl4.py::test_deadlock_two_receivers_of_nothing`). A deadlock
+detector for this world is a cycle detector on paths.
+
+### 13.4 The sender race
+
+Suppose two machines send on one channel. Each begins by reading the flag, each
+sees empty, and each proceeds to write. Proposition 11's total serialization
+does not save them, because the test and the write are different *steps*: in
+the shipped codegen 6 rounds separate a sender's successful flag test from its
+data write and 13 rounds separate it from its flag write. Corollary 12 orders
+machine 1's read before machine 2's within the round, but at that instant
+neither has written anything, so both read $0$:
+
+| round | machine 1 (sender) | machine 2 (sender) | flag | data |
+|---|---|---|---|---|
+| $r$ | `LOAD` flag $\to 0$ | | $0$ | — |
+| $r$ | | `LOAD` flag $\to 0$ | $0$ | — |
+| $r+6$ | `STORE` data $= a$ | | $0$ | $a$ |
+| $r+6$ | | `STORE` data $= b$ | $0$ | $b$ — *$a$ is lost* |
+| $r+13$ | `STORE` flag $= 1$ | | $1$ | $b$ |
+| $r+13$ | | `STORE` flag $= 1$ | $1$ | $b$ |
+
+Two sends, one delivery. Symmetrically two receivers can both observe *full*
+and both take the datum, delivering one message twice. The window is not an
+instant but thirteen rounds wide, which makes it easy to hit and impossible to
+close by care alone.
+
+The classical fix is an atomic test-and-set, and the ISA has none: `STORE`
+writes, `LOAD` reads, and no instruction does both. `EXEC` is atomic across a
+whole nested chain (§13.1), so a hand-written `.vasm` program could in
+principle build a critical section from it; VHL takes the static route instead
+and refuses the shape. A channel may have at most one sending machine and at
+most one receiving machine, checked when the machine blocks are compiled — which
+makes each of the two cells single-writer in each phase of the handshake. The
+check counts *machines*, not statements: two `send`s in one body are ordered by
+that machine's own program order and are not a race.
+
+### 13.5 The channel protocol
+
+A channel is two adjacent cells: a **flag** ($0$ = empty, the $+x$ unit = full)
+and a **data** word one cell up in $z$. Cells never written read as zero, so a
+channel is empty without initialization. Each side is a wait followed by two
+memory operations, and the whole of its correctness is two ordering
+constraints:
+
+- **(S)** the sender writes data strictly before the flag — wait for
+  flag $= 0$; `STORE` data; `STORE` flag $= 1$;
+- **(R)** the receiver reads data strictly before clearing the flag — wait for
+  flag $\ne 0$; `LOAD` data; `STORE` flag $= 0$.
+
+> **Proposition 13 (one-slot SPSC correctness).** Under Proposition 11's
+> serialization, with one sending and one receiving machine, (S) and (R) make
+> the pair a faithful one-slot buffer: the $k$-th value the receiver takes is
+> the $k$-th value the sender sent, taken exactly once, and no deposited value
+> is overwritten before it is read. Hence if the receiver performs at least as
+> many receives as the sender performs sends, delivery is exactly-once and
+> FIFO.
+>
+> *Proof.* The flag is written $0 \to 1$ only by the sender and $1 \to 0$ only
+> by the receiver, so the two writers never contend, and its value alternates
+> from an initial $0$ — the cell was never written, and unwritten cells read as
+> zero. Index the alternations: the sender's $k$-th flag write is the $k$-th
+> $0 \to 1$ transition and the receiver's $k$-th clear the $k$-th $1 \to 0$.
+> *No torn read:* the receiver's $k$-th data read is in a round strictly after
+> the one in which it observed flag $\ne 0$ for the $k$-th time; that
+> observation is at or after the sender's $k$-th flag write (Corollary 12),
+> which by (S) is strictly after the sender's $k$-th data write — and strictly
+> before the sender's $(k{+}1)$-th data write, which is still waiting on a
+> clear that has not happened. So the datum read is the $k$-th one
+> deposited. *No lost
+> write:* the sender's $(k{+}1)$-th data write follows its $(k{+}1)$-th
+> observation of flag $= 0$, and after the initial state the flag is $0$ only
+> by the receiver's $k$-th clear, which by (R) is strictly after the receiver
+> read the $k$-th datum — a slot is refilled only once emptied. Order on each
+> side follows from its own statements running in program order. ∎
+
+The hypothesis in the last sentence is not decoration. `send` returns as soon
+as it has set the flag, so the channel carries one message of slack: a sender
+whose partner receives fewer times can halt leaving an undelivered value in
+the slot, and both machines halt cleanly with nothing to report. (Two sends
+against one receive does exactly that — the second value is deposited, the
+flag is left set, and the world ends.) In the other direction an
+over-receiving machine does not lose anything; it orbits until its step budget
+runs out. Matching the counts is the program's job, not the channel's, and
+nothing in the language checks it. A subtle hazard: VHL's binary subtraction
+and multiplication operators evaluate their right operand first, so an
+expression like `recv(c) - recv(d)` receives from `d` before `c`, which
+deadlocks against a sender that fills `c` before `d` — receive order and source
+order differ. See the fuller treatment in §14 (reference.md's evaluation order
+note).
+
+Note what the proof does not use: no atomicity beyond a single step, no fence,
+no happens-before relation other than round order. That is Proposition 11
+earning its keep — the memory model is strong enough that two cells and two
+orderings suffice, with no hardware primitive underneath.
+
+One geometric hypothesis hides in "the flag reads as the $+x$ unit". A flag is
+a *vector*, and the receiver reads it through its own live frame; the branch
+that tests it uses frame-local guards $(\pm 1, 0, 0)$ (§4). Were the two
+machines holding different frames, the sender's $+x$ would arrive rotated and
+the guard would be deciding by an angle rather than by a value. VHL's codegen
+emits no rotation at all, so every VHL machine runs the identity frame from its
+first instruction to `HALT` and the convention is exact. In general, two
+machines exchanging a *direction* must first agree on a frame — the concurrent
+echo of §12.1's observation that a chain means what it says only under the
+orientation it was authored in.
+
+## 14. Open problems
 
 1. ~~Scale as an argument channel~~ (spec Q2) — shipped in v0.3b. The pose
    group is now $\mathrm{Sim}(3)$: a scalar $s$ multiplies *movement*
@@ -560,9 +1055,9 @@ The implementation's numerical rules, in terms of the structures above:
    behaves identically only across call sites sharing an orientation —
    scaled self-similar recursion works straight off (`zoom.vsr`), but
    fractals with *turns* (Koch, Lévy) require orientation-specialized chain
-   clones, one per call-site frame class. That cloning transform is
-   exactly what a compiler targeting Versor would have to do, and remains
-   open.
+   clones, one per call-site frame class. ~~That cloning transform remains
+   open~~ — it is now a shipped compiler pass, `versor/clone.py`; see
+   §12.1 for the transform, its correctness, and when it terminates.
 2. **Executable memory** (spec Q4): stored vectors as code would make the
    step map depend on $M$ along the path, breaking the piecewise-constant
    structure of §8 in interesting ways (program space becomes
@@ -593,3 +1088,16 @@ The implementation's numerical rules, in terms of the structures above:
    sphere decodes, versus 72.2 % for cubic-26 and 73.7 % for icosa32. What
    remains open is a *proof* of packing optimality and a decoder whose cell
    *areas* (not just margins) are equalized.
+7. **Channel placement as facility location.** §13.2's floorplan is chosen,
+   not optimized: the channel arena sits near $x = -300$ because that is far
+   from where programs compute, and the strides are 2 because 1 would let a
+   routing overshoot land in a neighbouring cell. Proposition 10 says the
+   router reaches any target in at most three movers, so placement does not
+   change latency to first order — but it does change *residue*, which grows
+   with route length ($6.4 \times 10^{-16}$ at unit distance,
+   $1.5 \times 10^{-10}$ at 1000 units) and is spent against the $\pm 0.5$ a
+   unit cell affords. Ask for the placement of $k$ shared channels and $n$
+   private arenas minimizing worst-case routing residue subject to
+   non-aliasing: a facility-location problem in $\mathbb{Z}^3$ with a
+   floating-point objective, whose answer would also say how large a lattice
+   may get before it is too large to route across.

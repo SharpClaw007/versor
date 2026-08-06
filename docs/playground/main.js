@@ -3,7 +3,7 @@ import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 
 import { AsmError, assemble } from "./asm.js";
 import { EXAMPLE_INPUTS, EXAMPLES } from "./examples.js";
-import { Machine, VersorFault, qrot } from "./versor.js";
+import { Machine, VersorFault, World, outText, qrot } from "./versor.js";
 
 const CLASS_COLORS = {
   data: 0x14b8a6, arithmetic: 0xff7f50, frame: 0xa855f7, control: 0x6b7280,
@@ -97,6 +97,28 @@ function compileAndRun() {
   const input = tokens.length && tokens.every((t) => t !== "" && Number.isFinite(Number(t)))
     ? tokens.map(Number)
     : raw;  // non-numeric input feeds INP as char codes
+
+  // Multi-machine program (source has .machine blocks): run the shared-
+  // memory World instead of a lone Machine, labeling each machine's output.
+  // Per-machine path visualization is not implemented in the JS playground;
+  // the 3D view clears for multi-machine programs.
+  if (prog.machines && prog.machines.length > 1) {
+    const world = new World({ ...prog, chains }, { input: [input], stepBudget: 60000 });
+    const res = world.run();
+    records = [];
+    outBuf = [];
+    buildPath();
+    $("out").textContent = res.machines
+      .map((mr, i) => outText(mr.out).split("\n").filter(Boolean)
+        .map((line) => `[${world.names[i]}] ${line}`).join("\n"))
+      .filter(Boolean).join("\n");
+    setStatus(res.machines
+      .map((mr, i) => `[${world.names[i]}] ${mr.haltReason} after ${mr.steps} steps`)
+      .join("  "),
+      res.machines.some((mr) => mr.haltReason.startsWith("fault:")));
+    return true;
+  }
+
   const m = new Machine({ ...prog, chains },
     { trace: true, stepBudget: 60000, input });
   try {

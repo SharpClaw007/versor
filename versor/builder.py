@@ -35,7 +35,7 @@ import numpy as np
 from .decode import get_decoder
 from .errors import LoadError
 from .isa import MNEMONIC_TO_TRIPLE
-from .loader import Program, from_dict
+from .loader import MachineSpec, Program, from_dict
 from .quat import Quat
 
 TWO_PI = 2.0 * math.pi
@@ -297,6 +297,8 @@ class ProgramBuilder:
         self.decoder = decoder
         self._dirs = _mnemonic_dirs(decoder)  # validates the decoder name
         self.chains: list[ChainBuilder] = []
+        self.machines: list[MachineSpec] = []
+        self.extra_warnings: list[str] = []  # e.g. VHL's unpaired-channel checks
 
     def chain(self, comment: str = "") -> ChainBuilder:
         cb = ChainBuilder(len(self.chains), comment, self._dirs)
@@ -304,12 +306,27 @@ class ProgramBuilder:
         return cb
 
     def to_dict(self) -> dict:
-        return {"version": "0.1", "name": self.name, "decoder": self.decoder,
-                "chains": [c._finish() for c in self.chains]}
+        d = {"version": "0.1", "name": self.name, "decoder": self.decoder,
+             "chains": [c._finish() for c in self.chains]}
+        if self.machines:
+            d["machines"] = [
+                {
+                    "chain": m.chain,
+                    "name": m.name,
+                    "P0": [float(c) for c in m.P0],
+                    "F0": [float(c) for c in m.F0],
+                    "S0": m.S0,
+                }
+                for m in self.machines
+            ]
+        return d
 
     def build(self) -> Program:
         """Build and validate (runs the same validation + lint as the loader)."""
-        return from_dict(self.to_dict())
+        prog = from_dict(self.to_dict())
+        if self.extra_warnings:
+            prog.warnings.extend(self.extra_warnings)
+        return prog
 
     def save(self, path: str) -> Program:
         import json

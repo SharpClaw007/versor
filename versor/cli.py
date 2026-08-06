@@ -9,6 +9,7 @@ from .errors import LoadError, VersorFault
 from .loader import load
 from .machine import DEFAULT_STEP_BUDGET, Machine, RunResult
 from .trace import Trace
+from .world import World
 
 
 def _load_any(path: str):
@@ -31,6 +32,59 @@ def _print_result(res: RunResult) -> None:
     print(f"-- net displacement: ({d[0]:.6g}, {d[1]:.6g}, {d[2]:.6g})", file=sys.stderr)
 
 
+def _resolve_input(input_list, input_text_list, i: int):
+    """Machine i's INP buffer: the i-th --input occurrence wins; otherwise
+    the i-th --input-text occurrence; otherwise no input."""
+    if input_list and i < len(input_list):
+        return [float(v) for v in input_list[i].split(",") if v.strip()]
+    if input_text_list and i < len(input_text_list):
+        return input_text_list[i]
+    return None
+
+
+def _print_world_result(name: str, res: RunResult) -> None:
+    text = res.out_text()
+    if text:
+        for line in text.split("\n"):
+            print(f"[{name}] {line}")
+    d = res.displacement
+    print(f"-- [{name}] halted: {res.halt_reason} after {res.steps} steps",
+          file=sys.stderr)
+    print(f"-- [{name}] net displacement: ({d[0]:.6g}, {d[1]:.6g}, {d[2]:.6g})",
+          file=sys.stderr)
+
+
+def _cmd_run_multi(args, prog) -> int:
+    inputs = [_resolve_input(args.input, args.input_text, i)
+              for i in range(len(prog.machines))]
+    want_trace = bool(args.trace or args.animate)
+    w = World(prog, decoder=args.decoder, step_budget=args.steps,
+              inputs=inputs, traces=want_trace)
+    wr = w.run()
+    code = 0
+    for name, res in zip(wr.names, wr.machines):
+        _print_world_result(name, res)
+        if res.halt_reason.startswith("fault:"):
+            code = 1
+
+    if want_trace:
+        traces = [m.trace for m in w.machines]
+        if any(len(t) for t in traces):
+            from . import viz
+            title = prog.name or args.file
+            if args.trace:
+                png = viz.render(traces, args.trace, title=title, names=wr.names)
+                print(f"-- trace image: {png}", file=sys.stderr)
+            if args.animate:
+                gif = viz.animate(traces, args.animate, title=title,
+                                  names=wr.names, fps=args.fps, spin=args.spin)
+                print(f"-- animation: {gif}", file=sys.stderr)
+        else:
+            print("-- no steps recorded (every machine faulted before its "
+                  "first step); skipping --trace/--animate", file=sys.stderr)
+    return code
+
+
 def cmd_run(args) -> int:
     try:
         prog = _load_any(args.file)
@@ -40,12 +94,11 @@ def cmd_run(args) -> int:
     for w in prog.warnings:
         print(f"warning: {w}", file=sys.stderr)
 
+    if len(prog.machines) > 1:
+        return _cmd_run_multi(args, prog)
+
     trace = Trace() if (args.trace or args.animate) else None
-    inp = None
-    if args.input is not None:
-        inp = [float(v) for v in args.input.split(",") if v.strip()]
-    elif args.input_text is not None:
-        inp = args.input_text
+    inp = _resolve_input(args.input, args.input_text, 0)
     m = Machine(prog, step_budget=args.steps, trace=trace,
                 decoder=args.decoder, input=inp)
     code = 0
@@ -165,10 +218,12 @@ def main(argv=None) -> int:
                     help="step budget (default 1e6)")
     pr.add_argument("--decoder", choices=sorted(DECODERS), default=None,
                     help="override the program's decoder")
-    pr.add_argument("--input", default=None,
-                    help="comma-separated scalars for INP")
-    pr.add_argument("--input-text", default=None,
-                    help="string whose char codes feed INP")
+    pr.add_argument("--input", action="append", default=None,
+                    help="comma-separated scalars for INP; repeat for "
+                         "multi-machine programs (i-th use = machine i)")
+    pr.add_argument("--input-text", action="append", default=None,
+                    help="string whose char codes feed INP; repeat for "
+                         "multi-machine programs (i-th use = machine i)")
     pr.set_defaults(fn=cmd_run)
 
     pl = sub.add_parser("lint", help="validate a .vsr/.vasm program")

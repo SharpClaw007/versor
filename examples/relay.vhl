@@ -1,0 +1,26 @@
+# Two machines relay a counter through shared space.
+# alice sends n, then blocks for bob's echo and decrements; bob prints
+# whatever it receives and echoes it straight back, until alice signals
+# done by sending 0.
+chan fwd
+chan back
+machine alice {
+    let n = 3
+    while n {
+        send(fwd, n)
+        let n = recv(back) - 1
+    }
+    send(fwd, 0)
+}
+machine bob {
+    let going = 1
+    while going {
+        let x = recv(fwd)
+        if x {
+            print x
+            send(back, x)
+        } else {
+            let going = 0
+        }
+    }
+}

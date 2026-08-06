@@ -316,16 +316,21 @@ export class Machine {
     this.decoder = DECODERS[opts.decoder || program.decoder || "cubic26"]();
     this.stepBudget = opts.stepBudget ?? 1_000_000;
     this.maxCallDepth = opts.maxCallDepth ?? 1024;
-    this.P = [0, 0, 0];
+    this.P = opts.P0 ? opts.P0.slice() : [0, 0, 0];
+    this._P0Start = this.P.slice();
     this.F = opts.F0 ? opts.F0.slice() : QID.slice();
     this.S = opts.S0 ?? 1.0;
     this.A = [0, 0, 0];
     this.R = [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]];
-    this.M = new Map();
+    this.M = opts.memory ?? new Map();
     this.CS = [];
     this.AUX = [];
     this.OUT = [];
-    this.chain = 0;
+    const chain0 = opts.chain0 ?? 0;
+    if (!(chain0 >= 0 && chain0 < program.chains.length)) {
+      throw new Error(`chain0 ${chain0} out of range`);
+    }
+    this.chain = chain0;
     this.vertex = 0;
     this.steps = 0;
     this.skip = false;
@@ -499,13 +504,166 @@ export class Machine {
   run() {
     while (!this.halted) this.step();
     return {
-      out: this.OUT, displacement: this.P.slice(),
+      out: this.OUT, displacement: vsub(this.P, this._P0Start),
       haltReason: this.haltReason, steps: this.steps,
     };
   }
 }
 
+// OUT buffer rendered as text: chars joined, floats one per line (mirrors
+// versor/machine.py RunResult.out_text(), i.e. Python's f"{x:.6g}"). The
+// exponent must come from the value AFTER rounding to `precision` significant
+// digits, not before — e.g. 999999.5 rounds to 6 sig figs as 1.00000e+6
+// (exp 6, scientific), not as if its unrounded exponent (5, fixed) still
+// applied. toExponential(precision - 1) gives us that correctly-rounded
+// mantissa+exponent directly; every other digit string is derived from it.
+function fmtG(x, precision) {
+  if (x === 0) return Object.is(x, -0) ? "-0" : "0";
+  if (!Number.isFinite(x)) return String(x);
+  const neg = x < 0;
+  const [mantissaStr, expStr] = Math.abs(x).toExponential(precision - 1).split("e");
+  const exp = Number(expStr);
+  const digits = mantissaStr.replace(".", ""); // `precision` significant digits
+  let out;
+  if (exp < -4 || exp >= precision) {
+    let mant = digits[0] + (digits.length > 1 ? "." + digits.slice(1) : "");
+    if (mant.includes(".")) mant = mant.replace(/0+$/, "").replace(/\.$/, "");
+    out = `${mant}e${exp >= 0 ? "+" : "-"}${String(Math.abs(exp)).padStart(2, "0")}`;
+  } else if (exp >= 0) {
+    const intPart = digits.slice(0, exp + 1).padEnd(exp + 1, "0");
+    const fracPart = digits.slice(exp + 1);
+    out = fracPart ? `${intPart}.${fracPart}` : intPart;
+    if (out.includes(".")) out = out.replace(/0+$/, "").replace(/\.$/, "");
+  } else {
+    out = `0.${"0".repeat(-exp - 1)}${digits}`.replace(/0+$/, "").replace(/\.$/, "");
+  }
+  return (neg ? "-" : "") + out;
+}
+
+export function outText(out) {
+  const lines = [];
+  let run = [];
+  for (const item of out) {
+    if (typeof item === "string") {
+      run.push(item);
+    } else {
+      if (run.length) { lines.push(run.join("")); run = []; }
+      lines.push(fmtG(item, 6));
+    }
+  }
+  if (run.length) lines.push(run.join(""));
+  return lines.join("\n");
+}
+
+// ---------- world: N machines, one shared lattice memory, lockstep
+// round-robin (see versor/world.py) ----------
+export class World {
+  constructor(prog, opts = {}) {
+    this.M = new Map();
+    this.names = prog.machines.map((s, i) => s.name || `m${i}`);
+    this.machines = prog.machines.map((s, i) => new Machine(prog, {
+      memory: this.M, chain0: s.chain, P0: s.P0, F0: s.F0, S0: s.S0,
+      input: opts.input ? opts.input[i] : undefined,
+      stepBudget: opts.stepBudget,
+    }));
+    this.rounds = 0;
+  }
+  run() {
+    while (this.machines.some((m) => !m.halted)) {
+      this.rounds += 1;
+      for (const m of this.machines) {
+        if (m.halted) continue;
+        try { m.step(); } catch (e) {
+          if (!(e instanceof VersorFault)) throw e;  // haltReason already set
+        }
+      }
+    }
+    return {
+      machines: this.machines.map((m) => ({
+        out: m.OUT, haltReason: m.haltReason, steps: m.steps,
+      })),
+      rounds: this.rounds,
+    };
+  }
+}
+
 // ---------- program model ----------
+
+// A .vsr program failed validation (mirrors versor/errors.py's LoadError).
+export class LoadError extends Error {}
+
+function vecN(x, n, what) {
+  if (!Array.isArray(x) || x.length !== n) {
+    throw new LoadError(`${what}: expected an array of ${n}, got ${JSON.stringify(x)}`);
+  }
+  const out = x.map(Number);
+  if (out.some((c) => !Number.isFinite(c))) {
+    throw new LoadError(`${what}: non-numeric component in ${JSON.stringify(x)}`);
+  }
+  return out;
+}
+
+// float(x)-equivalent coercion: accepts JS numbers and numeric strings (like
+// Python's float()), rejects null/undefined/bool/array/object as NaN so the
+// caller can raise a LoadError instead of silently coercing to 0.
+function coerceFloat(x) {
+  if (typeof x === "number") return x;
+  if (typeof x === "string" && x.trim() !== "") return Number(x);
+  return NaN;
+}
+
+// Validates and defaults one machine spec, mirroring versor/loader.py's
+// from_dict machine loop (lines ~157-195): name defaults to `m<i>`, duplicate
+// names rejected, chain must be a valid in-range chain id, P0 defaults to
+// zeros, F0 defaults to identity (zero-norm F0 is a LoadError; non-unit F0 is
+// normalized — Python also warns on that path, but fromDict has no warnings
+// channel here, so we just normalize silently), S0 defaults to 1 and must
+// coerce to a number.
+function machineFromDict(rm, i, nChains, seenNames) {
+  if (typeof rm !== "object" || rm === null || Array.isArray(rm)) {
+    throw new LoadError(`machine ${i}: expected an object, got ${JSON.stringify(rm)}`);
+  }
+  const chain = rm.chain;
+  if (!Number.isInteger(chain) || !(chain >= 0 && chain < nChains)) {
+    throw new LoadError(
+      `machine ${i}: 'chain' must be a valid chain id, got ${JSON.stringify(chain)}`);
+  }
+  const name = "name" in rm ? String(rm.name) : `m${i}`;
+  if (seenNames.has(name)) {
+    throw new LoadError(`machine ${i}: duplicate machine name ${JSON.stringify(name)}`);
+  }
+  seenNames.add(name);
+  const P0 = "P0" in rm ? vecN(rm.P0, 3, `machine ${i} P0`) : [0, 0, 0];
+  let F0;
+  if ("F0" in rm) {
+    const F0v = vecN(rm.F0, 4, `machine ${i} F0`);
+    const fn = Math.hypot(...F0v);
+    if (fn < 1e-9) throw new LoadError(`machine ${i}: zero F0 quaternion`);
+    F0 = F0v.map((c) => c / fn);
+  } else {
+    F0 = QID.slice();
+  }
+  let S0 = 1.0;
+  if ("S0" in rm) {
+    S0 = coerceFloat(rm.S0);
+    if (!Number.isFinite(S0)) {
+      throw new LoadError(`machine ${i}: S0 must be a number, got ${JSON.stringify(rm.S0)}`);
+    }
+  }
+  return { name, chain, P0, F0, S0 };
+}
+
+function machinesFromDict(data, nChains) {
+  if (data.machines == null) {
+    return [{ name: "m0", chain: 0, P0: [0, 0, 0], F0: QID.slice(), S0: 1.0 }];
+  }
+  if (!Array.isArray(data.machines) || !data.machines.length) {
+    throw new LoadError("'machines' must be a non-empty list");
+  }
+  const seenNames = new Set();
+  return data.machines.map((rm, i) => machineFromDict(rm, i, nChains, seenNames));
+}
+
 export function fromDict(data) {
   const chains = [];
   for (const rc of data.chains) {
@@ -518,5 +676,6 @@ export function fromDict(data) {
     }
     chains[rc.id] = { id: rc.id, vertices, comment: rc.comment || "" };
   }
-  return { name: data.name || "", decoder: data.decoder || "cubic26", chains };
+  const machines = machinesFromDict(data, chains.length);
+  return { name: data.name || "", decoder: data.decoder || "cubic26", chains, machines };
 }
