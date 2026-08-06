@@ -885,9 +885,10 @@ spill slot is per-machine private — offset in $y$ by the machine id — while 
 channel cell is at one absolute address for everyone. Channels are the only
 place in a Versor world where two machines deliberately alias.
 
-The distance from machine 0's home to channel 0's flag cell is $424.26$ units,
-and one message costs the sender $1089$ units of travel and the receiver
-$1100$. Those numbers do *not* set the latency, and the reason is §3's operand
+The distance from machine 0's home to channel 0's flag cell is $424.26$ units.
+A machine whose entire program is one `send` walks $1089$ units before it
+halts; one whose entire program is one `recv` walks $1100$. Those numbers do
+*not* set the latency, and the reason is §3's operand
 channel: magnitude is the immediate, so a single harmless mover crosses 424
 units as readily as it crosses one. Distance is paid in **space**, not in time.
 What is paid in time is the fixed bookkeeping of the trip — an unblocked `send`
@@ -945,15 +946,14 @@ data write and 13 rounds separate it from its flag write. Corollary 12 orders
 machine 1's read before machine 2's within the round, but at that instant
 neither has written anything, so both read $0$:
 
-```
-round  machine 1 (sender)   machine 2 (sender)   flag  data
-  r    LOAD flag -> 0                             0     -
-  r    .                    LOAD flag -> 0        0     -
- r+6   STORE data = a       .                     0     a
- r+6   .                    STORE data = b        0     b     <- a is lost
-r+13   STORE flag = 1       .                     1     b
-r+13   .                    STORE flag = 1        1     b
-```
+| round | machine 1 (sender) | machine 2 (sender) | flag | data |
+|---|---|---|---|---|
+| $r$ | `LOAD` flag $\to 0$ | | $0$ | — |
+| $r$ | | `LOAD` flag $\to 0$ | $0$ | — |
+| $r+6$ | `STORE` data $= a$ | | $0$ | $a$ |
+| $r+6$ | | `STORE` data $= b$ | $0$ | $b$ — *$a$ is lost* |
+| $r+13$ | `STORE` flag $= 1$ | | $1$ | $b$ |
+| $r+13$ | | `STORE` flag $= 1$ | $1$ | $b$ |
 
 Two sends, one delivery. Symmetrically two receivers can both observe *full*
 and both take the datum, delivering one message twice. The window is not an
@@ -985,19 +985,39 @@ constraints:
 
 > **Proposition 13 (one-slot SPSC correctness).** Under Proposition 11's
 > serialization, with one sending and one receiving machine, (S) and (R) make
-> the pair a faithful one-slot buffer: every value sent is received exactly
-> once, in order, and no value is overwritten before it is read.
+> the pair a faithful one-slot buffer: the $k$-th value the receiver takes is
+> the $k$-th value the sender sent, taken exactly once, and no deposited value
+> is overwritten before it is read. Hence if the receiver performs at least as
+> many receives as the sender performs sends, delivery is exactly-once and
+> FIFO.
 >
 > *Proof.* The flag is written $0 \to 1$ only by the sender and $1 \to 0$ only
-> by the receiver, so its value alternates and the two writers never contend.
-> *No torn read:* the receiver reads data in a round strictly after the one in
-> which it observed flag $\ne 0$; that observation is at or after the sender's
-> flag write (Corollary 12), which is strictly after the sender's data write by
-> (S). So the datum read is the one deposited for this message. *No lost
-> write:* the sender writes data strictly after it observed flag $= 0$, and the
-> flag became $0$ only by the receiver's clear, which by (R) is strictly after
-> the receiver read the previous datum — a slot is refilled only once emptied.
-> Order follows from each side's own statements running in program order. ∎
+> by the receiver, so the two writers never contend, and its value alternates
+> from an initial $0$ — the cell was never written, and unwritten cells read as
+> zero. Index the alternations: the sender's $k$-th flag write is the $k$-th
+> $0 \to 1$ transition and the receiver's $k$-th clear the $k$-th $1 \to 0$.
+> *No torn read:* the receiver's $k$-th data read is in a round strictly after
+> the one in which it observed flag $\ne 0$ for the $k$-th time; that
+> observation is at or after the sender's $k$-th flag write (Corollary 12),
+> which by (S) is strictly after the sender's $k$-th data write — and strictly
+> before the sender's $(k{+}1)$-th data write, which is still waiting on a
+> clear that has not happened. So the datum read is the $k$-th one
+> deposited. *No lost
+> write:* the sender's $(k{+}1)$-th data write follows its $(k{+}1)$-th
+> observation of flag $= 0$, and after the initial state the flag is $0$ only
+> by the receiver's $k$-th clear, which by (R) is strictly after the receiver
+> read the $k$-th datum — a slot is refilled only once emptied. Order on each
+> side follows from its own statements running in program order. ∎
+
+The hypothesis in the last sentence is not decoration. `send` returns as soon
+as it has set the flag, so the channel carries one message of slack: a sender
+whose partner receives fewer times can halt leaving an undelivered value in
+the slot, and both machines halt cleanly with nothing to report. (Two sends
+against one receive does exactly that — the second value is deposited, the
+flag is left set, and the world ends.) In the other direction an
+over-receiving machine does not lose anything; it orbits until its step budget
+runs out. Matching the counts is the program's job, not the channel's, and
+nothing in the language checks it.
 
 Note what the proof does not use: no atomicity beyond a single step, no fence,
 no happens-before relation other than round order. That is Proposition 11

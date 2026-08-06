@@ -220,6 +220,25 @@ def concurrency_costs():
         w = World(compile_vhl(src).build(), traces=True, step_budget=budget)
         return w, w.run()
 
+    # --- icosa32 operand round-trip (docs/reference.md): concurrent mode
+    # always selects icosa32, whose cone centers are not axis-aligned, so an
+    # operand recovered as |v| carries rounding. out_text's %.6g hides it;
+    # the raw OUT buffer does not.
+    _, r99 = run("machine a {\n    print 99\n}\n")
+    raw99 = r99.machines[0].out[0]
+    assert repr(raw99) == "99.00000000000001" and r99.out_text(0) == "99"
+    print(f"  icosa32 operand round-trip: print 99 -> OUT holds {raw99!r}, "
+          f"out_text renders {r99.out_text(0)!r}")
+
+    # --- §13.5 the one message of slack: send returns once the flag is set,
+    # so a sender can halt with an undelivered value still in the slot.
+    _, rs = run("chan c\nmachine s {\n    send(c, 1)\n    send(c, 2)\n}\n"
+                "machine t {\n    print recv(c)\n}\n")
+    assert ([m.halt_reason for m in rs.machines] == ["HALT", "HALT"]
+            and [round(v) for v in rs.machines[1].out] == [1])
+    print("  channel slack: 2 sends vs 1 recv -> both HALT cleanly, "
+          "receiver got [1], value 2 left undelivered")
+
     # --- §13.2 one-shot handoff: instruction cost of send and recv
     w, r = run("chan c\nmachine s {\n    send(c, 1)\n}\n"
                "machine t {\n    let x = recv(c)\n}\n")
@@ -288,8 +307,8 @@ def concurrency_costs():
     walked = [sum(float(np.linalg.norm(rec.P1 - rec.P0))
                   for rec in m.trace.records) for m in w.machines]
     assert [round(d) for d in walked] == [1089, 1100]
-    print(f"  one handoff walks {walked[0]:.0f} units (sender), "
-          f"{walked[1]:.0f} (receiver) -- distance is free in time: "
+    print(f"  a whole-program single send walks {walked[0]:.0f} units, "
+          f"a single recv {walked[1]:.0f} -- distance is free in time: "
           f"magnitude is the operand")
 
     # --- §13.2 / open problem 7: routing residue grows with route length

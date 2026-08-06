@@ -140,6 +140,13 @@ loop:   OUT                  ; label: names the vertex before the next op
   or id) and its start position, which defaults to the origin. Declaration
   order is machine-id order, which is round-robin order. Machines share
   memory, so give them distinct starts unless aliasing is the point.
+- Unlike VHL, hand-written machines may rotate their frames — and a stored
+  vector is read back through whatever frame the reader holds. VHL's channel
+  flag convention (a `+x` unit means *full*, tested by frame-local `±x`
+  guards) presumes every machine sits in the identity frame, which VHL
+  guarantees because it emits no `ROT*` at all. A `.vasm` machine that rotates
+  will read a different frame-local component of the same flag, so any
+  cross-machine protocol has to fix a frame first.
 
 ## VHL (`.vhl`)
 
@@ -229,9 +236,11 @@ machine bob {
 - Concurrent programs always compile to the `icosa32` dialect — channel codegen
   parks values on the Versor-32 data stack — even machine blocks that never
   touch a channel. Its cone centers are not axis-aligned, so recovering an
-  operand as `|v|` round-trips through floating point: `print 99` emits
-  `99.00000000000001`, in concurrent mode and in any other icosa32 program.
-  Round on the way out if you need exactness.
+  operand as `|v|` round-trips through floating point: after `print 99` the
+  OUT buffer holds `99.00000000000001`, in concurrent mode and in any other
+  icosa32 program. Printed output is unaffected (`out_text` formats with
+  `%.6g`, so you see `99`) — but the raw value is what `RunResult.out`, the
+  Python API, and any equality comparison see. Round before comparing.
 
 ## Faults
 
