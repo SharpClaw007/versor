@@ -71,30 +71,26 @@ def test_two_receivers_rejected():
 
 def test_two_sends_from_one_machine_is_legal_spsc():
     """Two sends from the SAME machine are one sender, not two — must not
-    trip the 'multiple senders' check. send codegen is still Task 8's job,
-    so compilation still stops, but at the internal codegen guard (fix 2),
-    never at the (wrong, pre-fix-1) SPSC error."""
+    trip the 'multiple senders' check. With Task 8's codegen the program
+    compiles and runs: the receiver takes both values in order."""
     src = """
         chan c
         machine a {
             send(c, 1)
             send(c, 2)
         }
-        machine b { let x = recv(c) }
+        machine b {
+            print recv(c)
+            print recv(c)
+        }
     """
-    with pytest.raises(CompileError) as exc:
-        compile_vhl(src)
-    msg = str(exc.value)
-    assert "sender" not in msg
-    assert "internal" in msg and "send" in msg
+    r = compile_run(src)
+    assert r.machines[1].out == pytest.approx([1.0, 2.0])
 
 def test_send_nested_in_control_flow_passes_spsc_walk():
     """A send buried inside if-inside-while must still be found by the SPSC
-    walk (statement lists stay flat, so no recursion issue) and accepted —
-    not misreported as an SPSC or undeclared-channel problem. Compile-only:
-    it still can't finish compiling (send codegen is Task 8), so the only
-    thing pinned here is that the walker — not codegen — is what's exercised
-    by this shape."""
+    walk (statement lists stay flat, so no recursion issue) and must compile
+    to working codegen inside both a branch arm and a loop body."""
     src = """
         chan c
         machine a {
@@ -106,13 +102,16 @@ def test_send_nested_in_control_flow_passes_spsc_walk():
                 let n = n - 1
             }
         }
-        machine b { let x = recv(c) }
+        machine b {
+            let k = 3
+            while k {
+                print recv(c)
+                let k = k - 1
+            }
+        }
     """
-    with pytest.raises(CompileError) as exc:
-        compile_vhl(src)
-    msg = str(exc.value)
-    assert "sender" not in msg
-    assert "undeclared" not in msg
+    r = compile_run(src)
+    assert r.machines[1].out == pytest.approx([3.0, 2.0, 1.0])
 
 def test_fn_body_channel_use_rejected():
     src = """
@@ -154,3 +153,68 @@ def test_machine_control_flow_runs_through_world():
     """
     r = compile_run(src)
     assert r.machines[0].out == pytest.approx([3.0, 2.0])
+
+
+# --- Task 8: channel codegen (flag + data lattice cells, orbit-wait loops) ---
+
+def test_pingpong():
+    r = compile_run("""
+        chan req
+        chan rsp
+        machine alice {
+            send(req, 21)
+            print recv(rsp)
+        }
+        machine bob {
+            let x = recv(req)
+            send(rsp, x + x)
+        }
+    """)
+    assert r.machines[0].out[0] == pytest.approx(42.0)
+
+def test_send_zero_is_delivered():
+    r = compile_run("""
+        chan c
+        machine s { send(c, 0) }
+        machine t { print recv(c) + 5 }
+    """)
+    assert r.machines[1].out[0] == pytest.approx(5.0)
+
+def test_producer_consumer_loop():
+    r = compile_run("""
+        chan c
+        machine prod {
+            let i = 4
+            while i {
+                send(c, i)
+                let i = i - 1
+            }
+        }
+        machine cons {
+            let i = 4
+            while i {
+                print recv(c)
+                let i = i - 1
+            }
+        }
+    """)
+    assert [pytest.approx(v) for v in (4.0, 3.0, 2.0, 1.0)] == r.machines[1].out
+
+def test_deadlock_two_receivers_of_nothing():
+    """Each machine blocks on a channel the other only writes *after* its own
+    recv returns: nobody ever sets a flag, both orbit their wait loop until
+    the step budget runs out. (Multi-line bodies: a `{ ... }` written on one
+    line holds at most one statement.)"""
+    r = compile_run("""
+        chan a
+        chan b
+        machine x {
+            let v = recv(a)
+            send(b, v)
+        }
+        machine y {
+            let v = recv(b)
+            send(a, v)
+        }
+    """, step_budget=3000)
+    assert all(m.halt_reason == "fault: StepBudgetExhausted" for m in r.machines)

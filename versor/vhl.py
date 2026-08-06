@@ -22,6 +22,23 @@ v3 language:
     }
     repeat 2 { print 100 }      # repeat: counted loop sugar
 
+v4 adds concurrent `machine` blocks sharing one lattice, wired together by
+blocking single-producer/single-consumer channels:
+
+    chan c
+    machine prod { send(c, 41) }
+    machine cons { print recv(c) + 1 }
+
+A channel is two lattice cells at a fixed absolute address (CHAN_BASE): a
+flag (zero = empty, the +x unit = full) and a data word. `send` waits for
+the flag to clear, writes data, then sets the flag; `recv` waits for the
+flag to set, reads data, then clears the flag. Waiting is an *orbit* — a
+while-shaped loop that keeps re-LOADing the flag — so a blocked machine is
+still stepping and the world stays lockstep-deterministic. Ordering is the
+whole synchronisation story: the world runs one instruction per machine per
+round, so "data before flag" on the sender and "data before clear" on the
+receiver need no atomic primitive to be safe.
+
 Calling convention (data stack, so any of fn/input()/var*var selects the
 icosa32 dialect): the caller PUSHAs its live registers, then the arguments
 left-to-right, and CALLs; the callee POPAs parameters right-to-left into
@@ -402,6 +419,17 @@ def _stmts_use_channel(stmts) -> bool:
 SPILL_BASE = np.array([300.0, -300.0, 0.0])  # first slot's cell corner
 SPILL_STRIDE = 2.0                           # cells between slots (x axis)
 
+# Channel arena. Machines share one lattice, so a channel's cells must be at
+# the same absolute address for every machine — unlike spill slots, which are
+# per-machine private and therefore offset by machine id. Channel c owns two
+# cells one apart in z: the flag (empty / full) and the data word. The x
+# stride of 2 leaves an empty column between channels so a routing overshoot
+# of up to half a cell can never touch a neighbour's flag.
+CHAN_BASE = np.array([-300.0, 300.0, 0.0])   # channel 0's flag-cell corner
+CHAN_STRIDE = 2.0                            # cells between channels (x axis)
+MACHINE_DY = 10.0            # y offset between machine origins
+SPILL_MACHINE_DY = 10.0      # y offset between machines' private spill arenas
+
 
 class _TrackedChain(ChainBuilder):
     """ChainBuilder that reports every emission to the compiler so it can
@@ -444,9 +472,11 @@ class _ChainCompiler:
     def __init__(self, chain, fn_ids: dict[str, tuple[int, int]],
                  decoder: str = "cubic26", track: bool = False,
                  origin: np.ndarray | None = None,
-                 spill_base: np.ndarray | None = None):
+                 spill_base: np.ndarray | None = None,
+                 chans: dict[str, int] | None = None):
         self.c = chain
         self.fn_ids = fn_ids  # name -> (chain id, arity)
+        self.chans = chans if chans is not None else {}  # name -> channel idx
         self.decoder = decoder
         self.vars: dict[str, tuple[str, int]] = {}  # name -> (kind, reg|slot)
         self.free = [3, 2, 1]
@@ -561,6 +591,120 @@ class _ChainCompiler:
         self.vars[name] = ("mem", k)
         self.release(r)
         return r
+
+    # --- channels: a flag cell + a data cell, shared by all machines ---
+
+    def chan_flag_center(self, c: int) -> np.ndarray:
+        """Centre of channel c's flag cell. Empty (or never written) reads as
+        A = 0; full reads as the +x unit."""
+        return CHAN_BASE + np.array([CHAN_STRIDE * c + 0.5, 0.5, 0.5])
+
+    def chan_data_center(self, c: int) -> np.ndarray:
+        """Centre of channel c's data cell, one cell up in z from the flag."""
+        return self.chan_flag_center(c) + np.array([0.0, 0.0, 1.0])
+
+    def chan_index(self, ch: str, ln: int) -> int:
+        if ch not in self.chans:
+            raise _err(ln, f"undeclared channel {ch!r}")
+        return self.chans[ch]
+
+    def emit_wait(self, center: np.ndarray, until_empty: bool, ln: int):
+        """Orbit the flag cell until it reads (empty | full).
+
+        Requires A dead; leaves the machine at a statically-known position
+        (the branch-arm NOP past the flag-load site) and A clobbered.
+
+        Structurally identical to the `while` template — label, test, branch,
+        zero-net-displacement body, back-edge — so the same static-position
+        invariant holds: the loop's position is trip-count-independent, which
+        is what lets code after an unbounded wait keep spilling.
+
+        Frame safety: VHL codegen never emits a rotation, so every VHL machine
+        runs the identity frame from first instruction to halt. The +x unit
+        one machine STOREs into the flag is therefore read back verbatim by
+        the other, and `branch_on_a`'s frame-local (±1, 0, 0) guards test it
+        correctly. No frame negotiation between machines is needed — and this
+        is the whole reason a bare direction can serve as the flag."""
+        load_vec = self.dir_vec("LOAD", 0.5)
+        top, again, done = self.fresh("cwt"), self.fresh("cwa"), self.fresh("cwd")
+        self.route_to(center - load_vec, ln)
+        self.c.label(top)
+        self.c.load(0.5)                       # A = flag (0 or the +x unit)
+        if until_empty:
+            self.branch_on_a(again, done)      # flag > 0: occupied, keep waiting
+        else:
+            self.branch_on_a(done, again)      # flag > 0: full, proceed
+        self.c.at(again)
+        self.close_cycle_to(top, done, ln)
+        self.c.op("NOP", 1.0, to=top)
+        self.c.at(done)
+
+    def emit_send(self, ch: str, node, ln: int):
+        """Blocking send: wait for the flag to clear, write the data cell,
+        then set the flag. Data strictly before flag — the world serializes
+        one instruction per machine per round, so a receiver that sees the
+        flag set has necessarily already seen the data write."""
+        if self.pos is None:
+            raise _err(ln, "send needs a statically-known position — a "
+                           "function call made it unknown here")
+        entry = self.pos.copy()
+        c = self.chan_index(ch, ln)
+        flag, data = self.chan_flag_center(c), self.chan_data_center(c)
+        store_vec = self.dir_vec("STORE", 0.5)
+        popa_vec = self.dir_vec("POPA", 1.0)
+        loadi_vec = self.dir_vec("LOADI", 1.0)
+        self.eval(node, ln)                    # A = value
+        if self.pos is None:
+            raise _err(ln, "send needs a statically-known position — a "
+                           "function call in its value expression made it "
+                           "unknown here")
+        self.c.pusha()                         # park; A dead for routing
+        self.emit_wait(flag, until_empty=True, ln=ln)
+        self.route_to(data - store_vec - popa_vec, ln)
+        self.c.popa()
+        self.c.store(0.5)                      # data BEFORE flag
+        self.route_to(flag - store_vec - loadi_vec, ln)
+        self.c.loadi(1.0)                      # A = +x unit (nonzero flag)
+        self.c.store(0.5)
+        self.route_to(entry, ln)               # displacement-neutral statement
+
+    def emit_recv(self, ch: str, ln: int):
+        """Blocking receive, leaving the value in A at the entry position.
+
+        A-deadness on entry: recv is a *factor*, and every binary-op path in
+        `eval` parks its already-evaluated operand in a register (`movr`)
+        before descending into the other side — see `add`/`sub`/`mulvar` and
+        `combine_commutative`'s re-check discipline. So A holds nothing live
+        when a factor starts, which is what lets the wait loop route freely.
+
+        The value rides the data stack across the flag-clearing trip, because
+        every mover in a route clobbers A."""
+        if self.pos is None:
+            raise _err(ln, "recv needs a statically-known position — a "
+                           "function call made it unknown here")
+        entry = self.pos.copy()
+        c = self.chan_index(ch, ln)
+        flag, data = self.chan_flag_center(c), self.chan_data_center(c)
+        load_vec = self.dir_vec("LOAD", 0.5)
+        store_vec = self.dir_vec("STORE", 0.5)
+        popa_vec = self.dir_vec("POPA", 1.0)
+        # R0 is the reserved unit vector, so MOVA R0 / SUB R0 zeroes A from
+        # a known-finite value with two fixed-magnitude (idx + 0.5) ops. It
+        # has to be spelled this way rather than with `zero_a`: zero_a picks
+        # a scratch register, so its displacement is allocation-dependent and
+        # cannot be pre-subtracted from a route target — and a route emitted
+        # *after* zeroing would clobber the zero right back out of A.
+        mova0_vec = self.dir_vec("MOVA", 0.5)
+        sub0_vec = self.dir_vec("SUB", 0.5)
+        self.emit_wait(flag, until_empty=False, ln=ln)
+        self.route_to(data - load_vec, ln)
+        self.c.load(0.5)                       # A = value (data read FIRST)
+        self.c.pusha()                         # park value; A dead again
+        self.route_to(flag - mova0_vec - sub0_vec - store_vec, ln)
+        self.c.mova(0).sub(0)                  # A = R0 - R0 = exactly 0
+        self.c.store(0.5)                      # flag cleared AFTER data read
+        self.route_to(entry - popa_vec, ln)
+        self.c.popa()                          # A = value, back at entry
 
     def alloc(self, what: str, ln: int) -> int:
         if not self.free:
@@ -686,6 +830,8 @@ class _ChainCompiler:
                 self.release(t)
         elif kind == "call":
             self.eval_call(node[1], node[2], ln)
+        elif kind == "recv":
+            self.emit_recv(node[1], ln)
         else:  # pragma: no cover
             raise _err(ln, f"internal: unknown node {kind}")
 
@@ -803,6 +949,8 @@ class _ChainCompiler:
             elif kind == "print":
                 self.eval(stmt[1], stmt[2])
                 self.c.out()
+            elif kind == "send":
+                self.emit_send(stmt[1], stmt[2], stmt[3])
             elif kind == "return":
                 self.eval(stmt[1], stmt[2])
                 self.c.pusha()
@@ -875,9 +1023,7 @@ class _ChainCompiler:
                         self.c.at(other)
                         self.c.op("NOP", 1.0, to=end)
                     self.c.at(end)
-            else:
-                # reached by statement kinds with no codegen yet (send —
-                # Task 8 wires it); never silently drop a statement.
+            else:  # pragma: no cover — never silently drop a statement
                 raise _err(stmt[-1], f"internal: unknown statement {kind!r}")
         if stack:
             raise CompileError("unclosed '{' at end of file")
@@ -912,10 +1058,9 @@ def _compile_concurrent(fns: dict, chans: list[str],
                          machines: list[tuple]) -> ProgramBuilder:
     """Compile `machine` blocks: chain i (i < n_machines) is machine i's
     main, fn chains follow at offset n_machines. Channel declarations are
-    checked for SPSC (one sender, one receiver) but send/recv codegen is
-    Task 8 — a machine body using them parses and passes these checks, but
-    still fails to compile once codegen reaches the actual send/recv
-    statement (_ChainCompiler.run()/eval()'s internal-error guards)."""
+    checked for SPSC (one sender, one receiver); each surviving channel is
+    handed to every machine's compiler as an index into the shared channel
+    arena, where send/recv codegen lays down its flag and data cells."""
     n_machines = len(machines)
     if n_machines > MAX_MACHINES:
         raise CompileError(
@@ -965,13 +1110,16 @@ def _compile_concurrent(fns: dict, chans: list[str],
     fn_ids = {name: (n_machines + j, len(params))
               for j, (name, (params, _b, _ln)) in enumerate(fns.items())}
 
+    chan_ids = {name: i for i, name in enumerate(chans)}
+
     for i, (name, stmts, _decl_ln) in enumerate(machines):
-        origin = np.array([0.0, 10.0 * i, 0.0])
-        spill_base = SPILL_BASE + np.array([0.0, -10.0 * i, 0.0])
+        origin = np.array([0.0, MACHINE_DY * i, 0.0])
+        spill_base = SPILL_BASE + np.array([0.0, -SPILL_MACHINE_DY * i, 0.0])
         chain = _TrackedChain(i, name, b._dirs)
         b.chains.append(chain)
         mc = _ChainCompiler(chain, fn_ids, decoder=decoder, track=True,
-                             origin=origin, spill_base=spill_base)
+                             origin=origin, spill_base=spill_base,
+                             chans=chan_ids)
         mc.c.loadi(1).movr(0)  # R0 = unit, reserved (shared by all chains)
         mc.run(stmts)
         mc.c.halt()
