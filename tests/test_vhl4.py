@@ -218,3 +218,15 @@ def test_deadlock_two_receivers_of_nothing():
         }
     """, step_budget=3000)
     assert all(m.halt_reason == "fault: StepBudgetExhausted" for m in r.machines)
+
+
+# --- Task 10: the relay showpiece — two machines trading a counter through
+# two channels, home bands and channel band interleaved in the trace ---
+
+def test_relay_example():
+    with open("examples/relay.vhl") as f:
+        src = f.read()
+    r = compile_run(src, step_budget=200_000)
+    assert [round(v) for v in r.machines[1].out] == [3, 2, 1]
+    assert r.names == ["alice", "bob"]
+    assert all(m.halt_reason == "HALT" for m in r.machines)  # both halt cleanly

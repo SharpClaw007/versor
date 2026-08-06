@@ -9,7 +9,7 @@ from .errors import LoadError, VersorFault
 from .loader import load
 from .machine import DEFAULT_STEP_BUDGET, Machine, RunResult
 from .trace import Trace
-from .world import run_world
+from .world import World
 
 
 def _load_any(path: str):
@@ -55,19 +55,29 @@ def _print_world_result(name: str, res: RunResult) -> None:
 
 
 def _cmd_run_multi(args, prog) -> int:
-    if args.trace or args.animate:
-        print("-- multi-machine trace rendering lands with viz support; "
-              "skipping --trace/--animate for now", file=sys.stderr)
-
     inputs = [_resolve_input(args.input, args.input_text, i)
               for i in range(len(prog.machines))]
-    wr = run_world(prog, decoder=args.decoder, step_budget=args.steps,
-                   inputs=inputs, traces=bool(args.trace or args.animate))
+    want_trace = bool(args.trace or args.animate)
+    w = World(prog, decoder=args.decoder, step_budget=args.steps,
+              inputs=inputs, traces=want_trace)
+    wr = w.run()
     code = 0
     for name, res in zip(wr.names, wr.machines):
         _print_world_result(name, res)
         if res.halt_reason.startswith("fault:"):
             code = 1
+
+    if want_trace:
+        from . import viz
+        traces = [m.trace for m in w.machines]
+        title = prog.name or args.file
+        if args.trace:
+            png = viz.render(traces, args.trace, title=title, names=wr.names)
+            print(f"-- trace image: {png}", file=sys.stderr)
+        if args.animate:
+            gif = viz.animate(traces, args.animate, title=title,
+                              names=wr.names, fps=args.fps, spin=args.spin)
+            print(f"-- animation: {gif}", file=sys.stderr)
     return code
 
 

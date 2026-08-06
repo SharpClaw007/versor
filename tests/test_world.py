@@ -189,7 +189,7 @@ def test_cli_multi_machine_input_is_per_machine(tmp_path, capsys):
     assert "[a] 11" in out and "[b] 22" in out
 
 
-def test_cli_multi_machine_trace_notice_does_not_crash(tmp_path, capsys):
+def test_cli_multi_machine_trace_renders_multi_color_png(tmp_path, capsys):
     from versor import cli, loader
     b = ProgramBuilder("w")
     b.chain().loadi(1).out().halt()
@@ -199,10 +199,11 @@ def test_cli_multi_machine_trace_notice_does_not_crash(tmp_path, capsys):
                      MachineSpec(name="bob", chain=1)]
     p = tmp_path / "multi_trace.vsr"
     loader.save(prog, str(p))
-    assert cli.main(["run", str(p), "--trace", str(tmp_path / "out.png")]) == 0
+    out = tmp_path / "out.png"
+    assert cli.main(["run", str(p), "--trace", str(out)]) == 0
     err = capsys.readouterr().err
-    assert "viz support" in err
-    assert not (tmp_path / "out.png").exists()
+    assert "trace image" in err
+    assert out.exists() and out.stat().st_size > 0
 
 
 def test_cli_single_machine_input_unchanged(tmp_path, capsys):
