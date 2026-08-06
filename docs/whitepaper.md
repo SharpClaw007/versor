@@ -2,7 +2,7 @@
 
 *A geometric account of a language whose programs are paths.*
 
-**Version 0.1 · July 2026 · companion to [`versor-design.md`](../versor-design.md)
+**Version 0.5 · August 2026 · companion to [`versor-design.md`](../versor-design.md)
 and the reference implementation in [`versor/`](../versor)**
 
 Every numeric claim in this paper is reproduced by
