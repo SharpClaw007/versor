@@ -33,4 +33,4 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: node --test docs/playground/test/parity.test.mjs
+      - run: node --test docs/playground/test/parity.test.mjs docs/playground/test/world.test.mjs
