@@ -206,6 +206,35 @@ def test_cli_multi_machine_trace_renders_multi_color_png(tmp_path, capsys):
     assert out.exists() and out.stat().st_size > 0
 
 
+def test_cli_multi_machine_all_faulted_trace_skips_cleanly(tmp_path, capsys):
+    """Every machine faults on its very first step (RET with an empty call
+    stack -> StackUnderflow, raised inside step() before Machine.step()
+    ever reaches its trace.record() call — see machine.py:244-258), so
+    every trace is empty. Both --trace and --animate must skip rendering
+    instead of crashing (viz.animate raises ValueError on an empty trace;
+    viz.render would silently make a near-blank PNG) — same "nothing to
+    show" behavior the single-machine path gets for free from its
+    `if trace is not None and len(trace):` guard (cli.py, cmd_run)."""
+    from versor import cli, loader
+    b = ProgramBuilder("w")
+    b.chain().ret()                       # StackUnderflow immediately
+    b.chain().ret()                       # StackUnderflow immediately
+    prog = b.build()
+    prog.machines = [MachineSpec(name="a", chain=0),
+                     MachineSpec(name="b", chain=1)]
+    p = tmp_path / "multi_all_faulted.vsr"
+    loader.save(prog, str(p))
+    png = tmp_path / "out.png"
+    gif = tmp_path / "out.gif"
+    code = cli.main(["run", str(p), "--trace", str(png), "--animate", str(gif)])
+    err = capsys.readouterr().err
+    assert code == 1                      # fault: StackUnderflow on both
+    assert "[a] halted: fault: StackUnderflow" in err
+    assert "[b] halted: fault: StackUnderflow" in err
+    assert not png.exists()
+    assert not gif.exists()
+
+
 def test_cli_single_machine_input_unchanged(tmp_path, capsys):
     from versor import cli, loader
     b = ProgramBuilder("w", decoder="icosa32")

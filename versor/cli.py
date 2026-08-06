@@ -68,16 +68,20 @@ def _cmd_run_multi(args, prog) -> int:
             code = 1
 
     if want_trace:
-        from . import viz
         traces = [m.trace for m in w.machines]
-        title = prog.name or args.file
-        if args.trace:
-            png = viz.render(traces, args.trace, title=title, names=wr.names)
-            print(f"-- trace image: {png}", file=sys.stderr)
-        if args.animate:
-            gif = viz.animate(traces, args.animate, title=title,
-                              names=wr.names, fps=args.fps, spin=args.spin)
-            print(f"-- animation: {gif}", file=sys.stderr)
+        if any(len(t) for t in traces):
+            from . import viz
+            title = prog.name or args.file
+            if args.trace:
+                png = viz.render(traces, args.trace, title=title, names=wr.names)
+                print(f"-- trace image: {png}", file=sys.stderr)
+            if args.animate:
+                gif = viz.animate(traces, args.animate, title=title,
+                                  names=wr.names, fps=args.fps, spin=args.spin)
+                print(f"-- animation: {gif}", file=sys.stderr)
+        else:
+            print("-- no steps recorded (every machine faulted before its "
+                  "first step); skipping --trace/--animate", file=sys.stderr)
     return code
 
 
