@@ -1017,7 +1017,12 @@ against one receive does exactly that — the second value is deposited, the
 flag is left set, and the world ends.) In the other direction an
 over-receiving machine does not lose anything; it orbits until its step budget
 runs out. Matching the counts is the program's job, not the channel's, and
-nothing in the language checks it.
+nothing in the language checks it. A subtle hazard: VHL's binary subtraction
+and multiplication operators evaluate their right operand first, so an
+expression like `recv(c) - recv(d)` receives from `d` before `c`, which
+deadlocks against a sender that fills `c` before `d` — receive order and source
+order differ. See the fuller treatment in §14 (reference.md's evaluation order
+note).
 
 Note what the proof does not use: no atomicity beyond a single step, no fence,
 no happens-before relation other than round order. That is Proposition 11

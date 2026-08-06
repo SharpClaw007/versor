@@ -100,8 +100,8 @@ function compileAndRun() {
 
   // Multi-machine program (source has .machine blocks): run the shared-
   // memory World instead of a lone Machine, labeling each machine's output.
-  // Per-machine path/trace visualization lands with viz support (task 10);
-  // for now the 3D view just clears.
+  // Per-machine path visualization is not implemented in the JS playground;
+  // the 3D view clears for multi-machine programs.
   if (prog.machines && prog.machines.length > 1) {
     const world = new World({ ...prog, chains }, { input: [input], stepBudget: 60000 });
     const res = world.run();
